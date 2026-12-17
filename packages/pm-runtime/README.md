@@ -98,6 +98,8 @@ node --test test/*.test.mjs
 
 另外，在临时 DSH profile 中通过 `/api/session/create` 创建过全部 7 个 preset 的会话，均成功挂载；期间发现并修正了 `dsh-tool-workspace-dependencies` 缺少 `source` 配置的问题。
 
+最小真实模型验证（2026-12-17）也已通过：真实 `pm-system` profile 的 `pm-orchestrator` 在 `deepseek-account / deepseek-flash` 下调用 `pt_capability_list`，工具返回 53 项能力、`isError: false`，模型最终回答“能力数：53”，本轮未创建任务。完整记录见[验证记录](../../docs/04-技术系统/evidence/阶段四-最小真实模型验证-2026-12-17.md)。
+
 ## 已知边界
 
 - 任务存储采用运行根下的 JSON/JSONL 文件，未改用 DSH `storageDomain`；单元测试和重启持久化已验证，`storageDomain` 适配留在后续。
@@ -105,5 +107,5 @@ node --test test/*.test.mjs
 - 岗位业务 Skill 尚未单独落盘；当前岗位协议和职责在 persona 中。后续可把岗位运行说明、模板和质量检查方法迁入 Skill 文件。
 - QA/Verifier 已装配 `workflow` 工具，但未提供固定的 Workflow 脚本；由角色在需要时生成检查脚本。
 - 未接入业务知识库/RAG、本体和工作台；这些属于后续阶段。
-- 未以真实模型运行一次完整主任务；临时 profile 中只验证了 preset 挂载。用户接受/条件通过审批工具需要在真实 DSH 会话中实测。
+- 已通过最小真实模型验证（单工具调用），但未以真实模型运行完整主任务；完整任务中的子 Agent 委派、QA/Verifier、用户接受/条件通过审批尚未实测。
 - `load_workspace_dependencies` 的 `source` 指向本机 `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime`；应用迁移后需更新。

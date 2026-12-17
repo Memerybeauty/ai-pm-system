@@ -5,7 +5,7 @@
 - 项目版本：V1.0（设计基线）
 - 仓库初始化：2026-12-17
 - 当前阶段：阶段一、阶段二（待验收）；阶段四基础设施进行中（按用户指令提前实施，场景前提尚未完成）
-- 运行状态：`pm-system` 独立 profile、7 个岗位/验证 preset、项目任务服务和角色工具守卫已安装；真实模型端到端验证待完成
+- 运行状态：`pm-system` 独立 profile、7 个岗位/验证 preset、项目任务服务和角色工具守卫已安装；最小真实模型验证已通过，完整主任务端到端验证待完成
 
 ## 文档索引
 
@@ -78,7 +78,7 @@
 - 实现位置：[packages/pm-runtime](packages/pm-runtime/README.md)。
 - 安装位置：独立 `pm-system` profile；默认 preset 为 `pm-orchestrator`；模型沿用本机 DeepSeek 账号。
 - 当前能力：任务服务、六岗位 + Verifier preset、任务/委派/质量/审批协议、角色工具守卫、任务事件与追踪。
-- 当前验证：运行包 7 项单元测试通过；临时 profile 中 7 个 preset 均成功挂载；真实模型端到端运行与审批实测尚未完成。
+- 当前验证：运行包 7 项单元测试通过；临时 profile 中 7 个 preset 均成功挂载；最小真实模型验证通过（`pm-orchestrator` 调用 `pt_capability_list` 返回 53 项能力，未创建任务）；完整主任务端到端、子 Agent 委派和审批实测尚未完成。详见[验证记录](docs/04-技术系统/evidence/阶段四-最小真实模型验证-2026-12-17.md)。
 
 ## 使用约定
 
