@@ -1,0 +1,30 @@
+# 依赖与系统文件
+node_modules/
+.pnpm-store/
+.DS_Store
+**/.DS_Store
+
+# 运行数据、输出与证据
+data/
+output/
+output-*/
+evidence/
+**/audit/*.jsonl
+**/llm-raw/
+**/test-results.json
+
+# 密钥与凭证
+secrets/
+.credentials.yaml
+.env
+.env.*
+*.key
+*.pem
+
+# 临时与生成文件
+*.bak-*
+*.tmp
+*.tmp-*
+*.log
+coverage/
+dist/
