@@ -5,6 +5,7 @@
 - 盘点对象：DSH Desktop 0.2.1-rc.5 / Cordis 4.0.5，`desktop` profile，当前会话 preset 为 `standard`
 - 盘点证据：[DSH 能力盘点快照](evidence/DSH能力盘点-2026-12-17.md)
 - 性质：阶段四准备材料。本文只做能力映射，不创建岗位 preset、不修改 DSH 配置
+- 设计定位：本文件是[岗位体系运行化设计](岗位体系运行化设计.md)的能力映射与证据附录，不是运行化设计主文件；主设计回答岗位配置、委派、权限、协议、流程控制、质量、状态与审计
 
 ## 1. 结论摘要
 
@@ -36,7 +37,7 @@
 | Agent 与 preset | 已加载 `standard`、`ptc`、`minimal`、`cordis`；默认 `standard`；当前会话为 `standard` | 六类岗位需新建岗位 preset；现有 preset 是编码/组合用途 |
 | 可见工具 | 47 个：文件、Bash、Web、`lit_*`、子 Agent、Workflow、Skill、todo、goal、schedule、present、内省/插件管理等 | 可作为岗位工具面的基础；需按岗位裁剪和配置 |
 | 子 Agent 委派 | `subagent`、`subagent_fork`、`send_message`、`list_agents`、`interrupt_agent` 可用；服务支持 spawn/fork、持久会话与消息 | 岗位委派的基础；需配置岗位子 preset 与白名单 |
-| Workflow | `workflow` 工具可用，`workflowEngine` 服务存在；安装包含 `workflow-ptc` | 适合承载确定性流程节点、并行和汇总 |
+| Workflow | `workflow` 工具可用，`workflowEngine` 服务存在；安装包含 `workflow-ptc`；0.2.1 agent 子任务未暴露子级 preset 选择 | 适合岗位内/验证内的确定性检查与汇总；不作为跨岗位流程控制器 |
 | Agent Team（实验） | 宿主服务目录有 `agentTeams`；当前会话无团队工具；配置中无 team bundle | 可评估其持久任务板，但实验性、当前未启用 |
 | 任务与调度 | `todo_write`、`goals`、`jobs`、`schedule` 可用；会话支持父子关系；无业务任务状态机 | 需决定原生任务能力与项目任务服务的分工 |
 | 会话与追踪 | 会话 JSONL 持久化、会话查询、投影、轨迹 UI、会话日志导出、遥测服务存在 | 可作为执行追踪和审计证据基础；业务审计需另建 |
@@ -52,7 +53,7 @@
 | Agent 运行配置 | `dsh-agent-preset` + `dsh-persona` + `dsh-agent-instructions` + Skill；`standard` 已含工具、指令、子 Agent 和 Workflow | preset 可用；无岗位 preset | 六岗位定位、职责、边界、工具面的配置 | 新建岗位 preset；稳定基线放岗位职责/边界，场景要求作为任务约束 |
 | Preset 管理 | `agentPresets` 服务：注册、列表、解析、选择、读取组合；profile/bundle 补丁声明 preset | 4 个 preset；199 条宿主配置 | 项目 preset 集、默认值、场景覆盖、版本管理 | 建立项目 bundle，声明岗位 preset；岗位基线与场景配置分层；验证子级 preset 加载 |
 | SubAgent 协作 | `subagents` 服务；`subagent`/`subagent_fork`/`send_message`/`list_agents`/`interrupt_agent`；spawn/fork 提供方 | 工具可用；当前工具 schema 未暴露 `agent_preset` | 子级岗位 preset 绑定、白名单、委派上下文、交接记录 | 在岗位统筹 preset 的委派工具配置 `agentPreset` / `allowedAgentPresets`；明确深度、上下文和输出契约；验证子级确实加载对应岗位 preset |
-| Workflow | `workflowEngine` 服务；`workflow` 工具；`workflow-ptc`；支持 JS 编排、并行/流水线、子 Agent 结构化输出 | 工具可用；无项目流程脚本 | 流程脚本、失败处理、结果校验、人工确认节点 | 用 Workflow 承载确定性节点（汇总、校验、交付）；不把开放式专业判断全部固化到脚本 |
+| Workflow | `workflowEngine` 服务；`workflow` 工具；`workflow-ptc`；支持 JS 编排、并行/流水线、子 Agent 结构化输出 | 工具可用；无项目流程脚本 | 流程脚本、失败处理、结果校验、人工确认节点 | 用 Workflow 承载岗位内/验证内的检查与汇总；跨岗位流程由任务服务/岗位统筹控制（0.2.1 未提供子级 preset 选择） |
 | Tool 管理 | 工具注册、`restrict`/`guard`、权限预设、沙箱策略、审批；47 个可用工具 | 工具与治理服务可用；无岗位工具矩阵 | 岗位—工具—权限矩阵、风险分级、业务 guard | 按岗位最小授权；高风险操作走审批；业务约束在工具执行层校验，不能只靠提示词 |
 | Knowledge 接入 | Skill、`lit_*` 文献知识库、Web 检索、`mcpResources` 服务、会话知识投影 | litkb 可用；MCP 服务存在但无 MCP 工具；无业务 RAG | 业务知识库、证据引用、本体语义关联、知识权限 | 评估 MCP 或专用知识插件接入业务资料；litkb 不替代业务知识；与阶段六本体连接 |
 | Task 管理 | 会话/父子关系、`jobs`、`goals`、`todo_write`、`schedule`、会话持久化/查询；`agentTeams` 任务板和任务依赖（服务存在，未启用） | 执行级机制可用；无业务任务状态机；Team 为实验能力 | 任务 ID、父子任务、CREATED–CANCELLED 状态、交接与责任、验收关联 | 先定义任务数据契约并映射原生会话/任务；需要业务状态时采用薄的项目任务服务；Agent Team 作为任务板候选单独评估 |
@@ -64,14 +65,14 @@
 
 | 岗位 | 建议 preset 载体 | 主要 DSH 工具/机制 | 关键缺口 |
 | --- | --- | --- | --- |
-| 岗位统筹 Agent | `project-orchestrator`（以 standard 为基础） | `subagent`/`send_message`/`workflow`/`todo_write`/`goals`/`schedule`/`present` | 六岗位子 preset 与白名单、任务服务、交接记录 |
-| 产品经理 Agent | `project-product-manager` | 文件/Web/`lit_*`/文档 Skill/`drawio-skill`/`subagent` | 岗位 preset、业务知识、需求与验收模板 |
-| 技术研究 Agent | `project-tech-research` | 文件/代码读取/Web/`lit_*`/`archify`/`drawio-skill` | 岗位 preset、内部技术资料、架构模板 |
-| 算法工程师 Agent | `project-algorithm-engineer` | `bash` + Python 运行时 + `jobs` + 文件 + `lit_*` | 数据集、评测脚本、实验记录与权限 |
-| 开发工程师 Agent | `project-developer` | 完整编码工具链、测试、`workflow`、`present`、审批/沙箱 | 岗位 preset、代码评审/合并门禁、生产写入限制 |
-| 项目与质量 Agent | `project-quality` | `read`/`grep`、独立子 Agent、文档 Skill、`present` | 独立 Verifier、验收规则、业务审计与质量报告 |
+| 岗位统筹 Agent | `pm-orchestrator`（以 standard 为基础） | `subagent`/`send_message`/`list_agents`/`interrupt_agent`/`todo_write`/`goals`/`schedule`/`present` | 六岗位子 preset 与白名单、任务服务、交接记录 |
+| 产品经理 Agent | `pm-product-manager` | 文件/Web/`lit_*`/文档 Skill/`drawio-skill` | 岗位 preset、业务知识、需求与验收模板 |
+| 技术研究 Agent | `pm-tech-research` | 文件/代码读取/Web/`lit_*`/`archify`/`drawio-skill`/受限 Bash | 岗位 preset、内部技术资料、架构模板 |
+| 算法工程师 Agent | `pm-algorithm-engineer` | `bash` + Python 运行时 + `jobs` + 文件 + `lit_*` | 数据集、评测脚本、实验记录与权限 |
+| 开发工程师 Agent | `pm-developer` | 完整编码工具链、测试、`read`/`write`、`jobs`、审批/沙箱 | 岗位 preset、代码评审/合并门禁、生产写入限制 |
+| 项目与质量 Agent | `pm-quality` | `read`/`grep`、独立 Verifier 子 Agent、质量检查 Workflow、文档 Skill | 独立 Verifier、验收规则、业务审计与质量报告 |
 
-说明：以上是阶段四的候选命名与配置方向，尚未实际创建；preset id 最终以阶段四配置为准。
+说明：以上是阶段四的候选命名与配置方向，尚未实际创建；完整工具面、审批、委派和协议见[岗位体系运行化设计](岗位体系运行化设计.md)。独立 Verifier 是 `pm-verifier` 机制预设，不是第七类岗位。
 
 ## 6. 岗位能力目录映射（53 项）
 
@@ -82,33 +83,33 @@
 | 编号 | 能力 | DSH 支撑 | 类型 | 缺口/项目需建设 |
 | --- | --- | --- | --- | --- |
 | ORCH-01 | 任务理解与目标识别 | Agent 推理 + `ask_user_question`；会话记录 | A+M | 任务接收/分析模板已有；业务任务记录服务可选 |
-| ORCH-02 | 复杂任务拆解 | Agent + `todo_write` + `workflow` | A+M | 项目任务状态、父子任务关系服务 |
+| ORCH-02 | 复杂任务拆解 | Agent + `todo_write` + 任务服务（子任务/父子关系） | A+M | 项目任务状态、父子任务关系服务 |
 | ORCH-03 | 岗位职责识别 | Agent + 职责体系/能力目录（需作为 Skill 或知识加载） | A+K | 将六岗位职责与能力目录转为岗位 Skill/知识输入 |
-| ORCH-04 | 工作计划编排 | Agent + `todo_write` + plan mode + `workflow` | A+M | 依赖、人工确认节点与计划变更的持久化 |
-| ORCH-05 | 任务依赖关系分析 | `agentTeams` 任务依赖（服务存在、工具未启用）；`workflow` 显式编排 | M | 启用并验证 Team，或项目任务服务的 DAG 记录 |
-| ORCH-06 | Agent 委派与协作管理 | `subagent`、`subagent_fork`、`send_message`、`list_agents`、`workflow` | M | 子级 `agentPreset`/白名单、委派策略与交接记录 |
+| ORCH-04 | 工作计划编排 | Agent + `todo_write` + 任务服务（计划/依赖） | A+M | 依赖、人工确认节点与计划变更的持久化 |
+| ORCH-05 | 任务依赖关系分析 | 任务服务 DAG；`agentTeams` 任务板（服务存在、工具未启用） | M | 任务服务的 DAG 记录；Agent Team 仅作候选 |
+| ORCH-06 | Agent 委派与协作管理 | `subagent`、`send_message`、`list_agents`、`interrupt_agent`、任务服务 | M | 子级 `agentPreset`/白名单、委派策略与交接记录 |
 | ORCH-07 | 进度跟踪与异常协调 | 会话、`jobs`、`goals`、`schedule` | M+B | 业务任务状态、进度、异常记录与升级 |
-| ORCH-08 | 成果整合与交付管理 | `read`/`write`、`present`、`workflow`、会话记录 | T+M | 交付包结构、证据与审核关联、一致性检查 |
+| ORCH-08 | 成果整合与交付管理 | `read`/`write`、`present`、任务服务、会话记录 | T+M | 交付包结构、证据与审核关联、一致性检查 |
 
 ### 6.2 产品经理 Agent（PM）
 
 | 编号 | 能力 | DSH 支撑 | 类型 | 缺口/项目需建设 |
 | --- | --- | --- | --- | --- |
-| PM-01 | 业务调研与需求分析 | Agent + `web_search`/`web_fetch` + `lit_*` + `subagent` | A+K | 业务知识库/内部资料、需求分析模板 |
+| PM-01 | 业务调研与需求分析 | Agent + `web_search`/`web_fetch` + `lit_*` + 项目知识 | A+K | 业务知识库/内部资料、需求分析模板 |
 | PM-02 | 用户角色与使用场景分析 | Agent + 检索与项目材料 | A+K | 用户角色与场景模板、访谈材料 |
 | PM-03 | 业务流程梳理 | Agent + `drawio-skill` + 文件/文档工具 | A+T+K | 业务流程模板与业务资料 |
 | PM-04 | 产品功能设计 | Agent + `read`/`write` + 文档 Skill | A+T | 产品方案与功能清单模板 |
 | PM-05 | 需求优先级分析 | Agent + 评审记录 | A | 优先级方法和决策记录模板 |
 | PM-06 | 产品架构与模块划分 | Agent + `drawio-skill`/`archify` | A+T | 产品架构模板、与系统架构的边界说明 |
-| PM-07 | PRD 编写 | Agent + `office-docx` Skill + `write` + `present` | T+A | PRD 模板与版本管理 |
-| PM-08 | 产品方案评审 | Agent + 独立子 Agent（`subagent`） | A+M | 评审清单、独立评审流程与整改记录 |
+| PM-07 | PRD 编写 | Agent + `office-docx` Skill + `write` | T+A | PRD 模板与版本管理 |
+| PM-08 | 产品方案评审 | Agent + 岗位统筹创建的独立评审子 Agent | A+M | 评审清单、独立评审流程与整改记录 |
 | PM-09 | 产品验收与需求变更分析 | Agent + 证据读取（`read`/`lit_*`） | A+K+B | 产品验收标准、验收记录、变更分析；业务证据链 |
 
 ### 6.3 技术研究 Agent（TR）
 
 | 编号 | 能力 | DSH 支撑 | 类型 | 缺口/项目需建设 |
 | --- | --- | --- | --- | --- |
-| TR-01 | 技术信息检索与研究 | `web_search`/`web_fetch`、`lit_*`、`subagent` | A+K | 内部技术资料、检索策略与证据要求 |
+| TR-01 | 技术信息检索与研究 | `web_search`/`web_fetch`、`lit_*`、项目知识 | A+K | 内部技术资料、检索策略与证据要求 |
 | TR-02 | 开源框架及产品分析 | `web_search`/`web_fetch` + `bash`/git + `read`/`grep` | A+T+K | 开源分析对比模板 |
 | TR-03 | 系统架构设计 | Agent + `archify`/`drawio-skill` | A+T | 系统架构模板与评审要求 |
 | TR-04 | 技术方案比较 | Agent + 检索资料 | A+K | 对比维度与评分标准 |
@@ -127,7 +128,7 @@
 | ALG-03 | 模型选型 | Agent + `lit_*`/`web_search` | A+K | 模型评估标准与候选记录 |
 | ALG-04 | 算法设计 | Agent + `bash`/代码工具 | A+T | 算法方案模板 |
 | ALG-05 | 算法评价体系设计 | Agent | A | 指标与测试方法模板 |
-| ALG-06 | 模型效果评估 | `bash`/Python + `jobs` + `subagent` | T+M+B | 评测数据、评测脚本、实验记录 |
+| ALG-06 | 模型效果评估 | `bash`/Python + `jobs` + 评测服务 | T+M+B | 评测数据、评测脚本、实验记录 |
 | ALG-07 | 算法调优 | `bash` + `jobs` + 代码 | T+M+B | 实验管理与调优流程 |
 | ALG-08 | 算法性能分析 | `bash` + `jobs` | T | 性能测试脚本与基线 |
 | ALG-09 | 算法工程化要求分析 | Agent | A | 算法工程化要求模板 |
@@ -137,10 +138,10 @@
 | 编号 | 能力 | DSH 支撑 | 类型 | 缺口/项目需建设 |
 | --- | --- | --- | --- | --- |
 | DEV-01 | 程序设计与代码开发 | `bash`、`read`/`write`/`edit`、`glob`/`grep` | T | 岗位 preset、编码规范与评审要求 |
-| DEV-02 | 软件架构和模块实现 | 编码工具 + `workflow` | T | 模块边界与测试要求 |
-| DEV-03 | API 接口设计与集成 | 编码工具 + `workflow` | T | 接口契约、测试与外部集成审批 |
+| DEV-02 | 软件架构和模块实现 | 编码工具 + 测试工具 | T | 模块边界与测试要求 |
+| DEV-03 | API 接口设计与集成 | 编码工具 + 接口测试 | T | 接口契约、测试与外部集成审批 |
 | DEV-04 | 数据库及数据处理 | `bash`/Python、文件工具；可经 MCP 接入数据源 | T+B | 数据访问与权限；数据/数据库服务（如需要） |
-| DEV-05 | Agent 和工具集成 | DSH 插件、MCP 客户端、`subagent` + 代码工具 | T+M | 集成设计、协议、兼容性与测试 |
+| DEV-05 | Agent 和工具集成 | DSH 插件、MCP 客户端 + 代码工具 | T+M | 集成设计、协议、兼容性与测试 |
 | DEV-06 | 自动化测试 | `bash` + 代码工具 + `jobs` | T | 测试环境与测试数据 |
 | DEV-07 | 日志分析和故障排查 | `read`/`grep` + `bash` | T | 日志来源与访问权限 |
 | DEV-08 | 性能优化 | `bash` + `jobs` + 代码 | T | 性能基线与 benchmark |
@@ -186,8 +187,8 @@
 
 1. **先建六岗位 preset，不新建 Agent。** 用 DSH 的 preset/persona 承载岗位基线与专业边界；工具与 Skill 按岗位最小授权；`preset` 不是安全沙箱，权限还需工具 guard、审批和沙箱共同落实。
 2. **用原生子 Agent 实现岗位委派，并显式绑定子级 preset。** 在岗位统筹的委派工具中配置 `agentPreset`/`allowedAgentPresets`，验证子级确实加载对应岗位 preset；不要让所有子级都继承父级通用工具面。
-3. **Workflow 只承载确定性流程节点。** 任务规划、专业判断等开放式工作交给 Agent；汇总、检查、交接汇总和需要固定结构的节点用 Workflow/结构化输出。
-4. **任务管理先做映射，不复制会话存储。** 先确定任务/子任务如何映射到会话、todo、goal、job 和 Agent Team 任务板；确需业务状态机时再引入薄任务服务，并保留与 DSH 会话的关联。
+3. **Workflow 只承载岗位内/验证内的确定性检查与汇总。** 主流程控制由项目任务服务状态机和岗位统筹承担；0.2.1 的 Workflow 子任务未提供跨岗位 preset 选择，不把跨岗位编排误放进 Workflow。
+4. **任务管理以项目任务服务为业务权威，不复制会话存储。** 先映射任务/子任务到会话、todo、goal、job；任务服务记录状态、委派、交接、验收和审计。Agent Team 任务板仅作实验候选，不作为首期底座。
 5. **Verifier 先由独立子 Agent/Workflow 实现。** 使用新上下文、只读工具、结构化结果和验收标准；验证规则稳定后再建设确定性验证器。不要把 auto-review 当作交付验收。
 6. **知识接入独立评估。** `litkb` 只能作为文献检索输入；业务知识与本体通过 MCP、知识插件或项目知识服务接入，并保留证据引用。
 7. **审计复用会话日志，业务审计单建。** 会话日志是证据底账；任务、岗位、能力、交接和审核记录需在项目侧保存与关联。
