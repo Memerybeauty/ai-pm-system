@@ -1,0 +1,32 @@
+{
+  "name": "dsh-pm-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AI 产品经理岗位自主 Agent 系统的阶段四运行包：任务服务、岗位 preset、工具权限与验证协议",
+  "main": "./lib/plugins/task-service.js",
+  "exports": {
+    ".": "./lib/plugins/task-service.js",
+    "./tools-orchestrator": "./lib/plugins/tools-orchestrator.js",
+    "./tools-role": "./lib/plugins/tools-role.js",
+    "./tools-quality": "./lib/plugins/tools-quality.js",
+    "./tools-verifier": "./lib/plugins/tools-verifier.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

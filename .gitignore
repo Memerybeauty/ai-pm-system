@@ -9,6 +9,7 @@ data/
 output/
 output-*/
 evidence/
+runtime/
 # 文档中的能力盘点证据是版本化资产，不按运行时证据忽略
 !docs/**/evidence/
 !docs/**/evidence/**

@@ -1,0 +1,283 @@
+import { CAPABILITIES } from '../capabilities.js'
+import { tool, obj, arrayOf, requireCaller } from '../helper.js'
+import { PROFESSIONAL_ROLES, ROLE_LABELS, ROLE_PRESETS } from '../roles.js'
+import { STATUS, getTaskStore } from '../store.js'
+
+export const name = 'pm-tools-orchestrator'
+export const inject = ['tools', 'approval']
+
+const criteriaItem = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' },
+    text: { type: 'string' },
+    mandatory: { type: 'boolean' },
+  },
+  required: ['text'],
+  additionalProperties: false,
+}
+
+const subtaskItem = {
+  type: 'object',
+  properties: {
+    subtask_id: { type: 'string' },
+    task_goal: { type: 'string' },
+    primary_role: { type: 'string', enum: [...PROFESSIONAL_ROLES] },
+    collaborating_roles: arrayOf({ type: 'string', enum: [...PROFESSIONAL_ROLES] }),
+    required_capabilities: arrayOf({ type: 'string' }),
+    input_refs: arrayOf({ type: 'string' }),
+    expected_output: { type: 'string' },
+    dependencies: arrayOf({ type: 'string' }),
+    acceptance_criteria: arrayOf(criteriaItem),
+  },
+  required: ['subtask_id', 'task_goal', 'primary_role', 'required_capabilities', 'acceptance_criteria'],
+  additionalProperties: false,
+}
+
+export function apply(ctx) {
+  const register = (definition) => ctx.tools.register(definition)
+  const approvalService = () => {
+    const approval = ctx.get?.('approval') ?? ctx.approval
+    if (!approval || typeof approval.request !== 'function') {
+      throw new Error('DSH approval 服务不可用，无法请求用户授权')
+    }
+    return approval
+  }
+  const askApproval = async (exec, toolName, reason) => {
+    if (!exec?.agent) throw new Error('当前调用没有 Agent 会话，无法请求用户审批')
+    const approval = approvalService()
+    const outcome = await approval.request({
+      agent: exec.agent,
+      toolName,
+      ...(exec.callId ? { callId: exec.callId } : {}),
+      reason: String(reason).slice(0, 2000),
+      ...(exec.signal ? { signal: exec.signal } : {}),
+    })
+    return outcome
+  }
+
+  register(tool({
+    name: 'pt_capability_list',
+    description: '列出六类岗位的 preset 与 53 项能力编号。用于规划子任务、填写 primary_role 和 required_capabilities；岗位选配须以能力归属为依据，不按关键词。',
+    parameters: obj({
+      role: { type: 'string', enum: [...PROFESSIONAL_ROLES], description: '可选：只返回某个岗位的能力' },
+    }),
+    async execute(args, exec) {
+      requireCaller(exec, 'orchestrator')
+      return {
+        role_labels: ROLE_LABELS,
+        role_presets: ROLE_PRESETS,
+        capabilities: CAPABILITIES
+          .filter((capability) => args.role === undefined || capability.role === args.role)
+          .map((capability) => ({
+            id: capability.id,
+            role: capability.role,
+            name: capability.name,
+            description: capability.description,
+            outputs: capability.outputs,
+          })),
+      }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_create',
+    description: '创建主任务记录（仅岗位统筹）。一个岗位统筹会话只能承载一个主任务。acceptance_criteria 必填，至少包含一项可验证标准。',
+    parameters: obj({
+      title: { type: 'string' },
+      goal: { type: 'string' },
+      background: { type: 'string' },
+      constraints: arrayOf({ type: 'string' }),
+      input_refs: arrayOf({ type: 'string' }),
+      deliverables: arrayOf({ type: 'string' }),
+      acceptance_criteria: arrayOf(criteriaItem),
+      required_capabilities: arrayOf({ type: 'string' }),
+    }, ['title', 'goal', 'acceptance_criteria']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const task = await store.createTask(args, actor)
+      return {
+        task_id: task.task_id,
+        status: task.status,
+        workspace: task.workspace,
+        delivery_dir: task.delivery_dir,
+        acceptance_criteria: task.acceptance_criteria,
+        next: '调用 pt_task_analyze 记录任务分析，再调用 pt_capability_list 与 pt_task_plan 制定子任务计划。',
+      }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_analyze',
+    description: '记录任务分析结果（仅岗位统筹）。要求任务处于 CREATED。分析结果用于后续选岗和规划。',
+    parameters: obj({
+      task_id: { type: 'string' },
+      summary: { type: 'string' },
+      scope: { type: 'string' },
+      required_capabilities: arrayOf({ type: 'string' }),
+      risks: arrayOf({ type: 'string' }),
+      open_questions: arrayOf({ type: 'string' }),
+    }, ['task_id']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const task = await store.analyzeTask(args, actor)
+      return {
+        task_id: task.task_id,
+        status: task.status,
+        analysis: task.analysis,
+        next: '调用 pt_task_plan 创建子任务与主要责任岗位。',
+      }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_plan',
+    description: '保存子任务计划并使主任务进入 READY（仅岗位统筹）。每项子任务必须给出唯一 subtask_id、一个主要责任岗位、所需能力编号和验收标准。需多岗位协作时拆成多个子任务，不把复合工作交给一个岗位。',
+    parameters: obj({
+      task_id: { type: 'string' },
+      subtasks: arrayOf(subtaskItem),
+    }, ['task_id', 'subtasks']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const task = await store.planTask(args, actor)
+      return {
+        task_id: task.task_id,
+        status: task.status,
+        subtasks: task.subtasks.map((subtask) => ({
+          subtask_id: subtask.subtask_id,
+          primary_role: subtask.primary_role,
+          required_capabilities: subtask.required_capabilities,
+          dependencies: subtask.dependencies,
+          acceptance_criteria: subtask.acceptance_criteria,
+        })),
+      }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_dispatch',
+    description: '为一个就绪子任务创建委派（仅岗位统筹）。返回 assignment_id、target_preset、workspace、suggested_prompt。随后必须用 subagent 工具，以 target_preset 作为 agent_preset、workspace 作为 cwd、suggested_prompt 作为 prompt 创建岗位子 Agent。',
+    parameters: obj({
+      task_id: { type: 'string' },
+      subtask_id: { type: 'string' },
+    }, ['task_id', 'subtask_id']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return store.dispatchSubtask(args, actor)
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_submit_verification',
+    description: '在所有必要子任务完成并提交结果后，提交主任务验证（仅岗位统筹）。任务进入 VERIFYING。返回 quality_prompt；随后创建 pm-quality 子 Agent 做质量审核。',
+    parameters: obj({
+      task_id: { type: 'string' },
+    }, ['task_id']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return store.submitVerification(args, actor)
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_complete',
+    description: '在质量审核结论为 PASS，或 CONDITIONAL PASS 并经用户接受后完成任务（仅岗位统筹）。条件通过会触发 DSH 用户审批；用户拒绝时任务退回 REWORK。',
+    parameters: obj({
+      task_id: { type: 'string' },
+    }, ['task_id']),
+    timeoutMs: 600000,
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const task = await store.getTask(args.task_id, actor)
+      const review = task.quality_reviews.find((item) => item.quality_review_id === task.current_quality_review_id)
+      let outcome
+      if (review?.final_verdict === 'CONDITIONAL') {
+        const residual = (review.residual_issues ?? []).join('；')
+        outcome = await askApproval(exec, 'pt_task_complete', `任务 ${task.task_id} 条件通过：请确认接受遗留问题：${residual || '见质量审核记录'}`)
+      }
+      return store.completeTask(args, actor, {
+        userAccepted: outcome === 'allowed-once',
+        approvalOutcome: outcome,
+      })
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_cancel',
+    description: '取消主任务（仅岗位统筹）。必须经用户审批；取消后历史记录保留，重新执行应创建新任务。',
+    parameters: obj({
+      task_id: { type: 'string' },
+      reason: { type: 'string' },
+    }, ['task_id', 'reason']),
+    timeoutMs: 600000,
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const outcome = await askApproval(exec, 'pt_task_cancel', `取消任务 ${args.task_id}：${args.reason}`)
+      if (outcome !== 'allowed-once') return { cancelled: false, approval_outcome: outcome }
+      return store.cancelTask(args, actor, { userAccepted: true })
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_get',
+    description: '读取任务完整记录（岗位统筹、项目与质量、Verifier）。用于确认状态、子任务、委派、结果、验证和质量审核记录。',
+    parameters: obj({
+      task_id: { type: 'string' },
+    }, ['task_id']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return store.getTask(args.task_id, actor)
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_list',
+    description: '列出任务摘要（岗位统筹、项目与质量）。可按状态过滤。',
+    parameters: obj({
+      status: { type: 'string', enum: Object.values(STATUS) },
+    }),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return { tasks: await store.listTasks(actor, args) }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_trace',
+    description: '读取任务业务事件流（岗位统筹、项目与质量、Verifier），用于还原执行链路；与 DSH 会话日志结合使用。',
+    parameters: obj({
+      task_id: { type: 'string' },
+    }, ['task_id']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return store.traceTask(args.task_id, actor)
+    },
+  }))
+
+  register(tool({
+    name: 'pt_approval_request',
+    description: '为任务中的高风险操作请求用户审批，并记录审批结果（仅岗位统筹）。调用会阻塞直到用户批准、拒绝或不可用。',
+    parameters: obj({
+      task_id: { type: 'string' },
+      reason: { type: 'string' },
+    }, ['task_id', 'reason']),
+    timeoutMs: 600000,
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const outcome = await askApproval(exec, 'pt_approval_request', `任务 ${args.task_id}：${args.reason}`)
+      const record = await store.recordApproval(args, actor, { outcome, callId: exec.callId })
+      return { outcome, approval: record }
+    },
+  }))
+}

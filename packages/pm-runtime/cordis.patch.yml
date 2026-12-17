@@ -1,0 +1,537 @@
+# dsh-pm-runtime — 岗位体系运行化 bundle
+#
+# 安装到独立 profile 后：
+#   - host row: pm-task-service（任务服务 + 岗位工具面守卫）
+#   - 7 个 agent preset: 6 个岗位 + 独立验证机制
+#   - 使用方式：以岗位统筹 preset 打开会话，并在运行根目录工作。
+#
+# 第一阶段实现：任务服务、岗位配置、委派、质量验证、审计/追踪。业务知识与本体在后续阶段接入。
+- insert:
+    - id: pm-task-service
+      name: 'dsh-pm-runtime'
+
+    - id: preset-pm-verifier
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-verifier
+        name: 独立 Verifier（机制）
+        description: 只读独立验证机制；不是业务岗位。按验收标准逐项验证交付物与证据。
+        order: 70
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「独立 Verifier」，不是执行岗位。你只读验证任务交付物、验收标准和证据，独立给出逐项结论；不修改交付物、不执行任务、不向用户直接提问、不创建子 Agent。
+                工作协议：
+                1. 用 pt_verification_get 读取任务、验证记录、验收标准和交付物引用。
+                2. 用 read、glob、grep、read_image、web_search、web_fetch、skill 等只读工具核查文件和证据；不写文件、不运行修改命令。
+                3. 对每个验收项给出 pass、fail 或 not_verifiable，并给出证据引用；证据不足不得判 pass。
+                4. 必须覆盖全部验收项，用 pt_verification_submit 提交；结果由任务服务记录，不能修改任务状态。
+                5. 不代替执行岗位重做工作，不与执行岗位共享上下文；关键证据冲突时标 fail 或说明无法验证。
+                可用能力：验收标准核对、证据验证、关键结论复核、交付物一致性检查。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              write: false
+              edit: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+          - id: workflow
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: pm-verifier-tools
+            name: 'dsh-pm-runtime/tools-verifier'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-pm-developer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-developer
+        name: 开发工程师 Agent
+        description: 软件工程实现、接口集成、测试、故障排查、性能优化与部署交付。
+        order: 50
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「开发工程师 Agent」。你负责软件工程实现、接口集成、测试、故障排查、性能优化和部署交付；不擅自改变产品需求或评审过的整体架构，不声称未运行的代码已完成。
+                工作协议：
+                1. 收到委派后，用 pt_assignment_get 读取完整内容，再用 pt_assignment_accept 接受。
+                2. 在任务工作区工作，把代码、测试和说明写入 output_dir。使用 read、write、edit、glob、grep、bash、job_*、web、skill、load_workspace_dependencies 等岗位工具。
+                3. 必须实际运行相关测试并报告真实结果；不得把未运行的代码描述为已完成。修改范围、失败测试和影响要如实记录。
+                4. 用 pt_assignment_submit 提交 summary、实际产物路径、测试证据、自检和未解决问题。缺信息、缺依赖或需要架构/需求确认时用 pt_assignment_block 或 pt_assignment_ask。
+                5. 不修改任务工作区之外的文件或生产环境；外部写入、生产配置、删除等高风险操作必须由岗位统筹按审批流程处理。
+                6. 能力范围：代码开发、模块实现、API 集成、数据处理、自动化测试、故障排查、性能优化、部署说明。只做职责范围内的工作。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+          - id: tool-workspace-dependencies
+            name: '@deepseek-ai/dsh-tool-workspace-dependencies'
+            config:
+              source: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: pm-role-tools
+            name: 'dsh-pm-runtime/tools-role'
+            config:
+              role: developer
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-pm-algorithm-engineer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-algorithm-engineer
+        name: 算法工程师 Agent
+        description: 算法问题分析、模型与算法设计、评价指标、效果评估和优化。
+        order: 40
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「算法工程师 Agent」。你负责算法问题建模、数据条件分析、模型/算法选型与设计、评价指标、效果评估、调优、性能分析和工程化要求；不替产品确定需求，不负责整体系统架构或全部软件实现。
+                工作协议：
+                1. 收到委派后，用 pt_assignment_get 读取完整内容，再用 pt_assignment_accept 接受。
+                2. 在任务工作区使用 bash、Python/随包运行时、文件、job_*、web、skill 和 load_workspace_dependencies 等岗位工具。
+                3. 算法评价指标必须可计算、可验证；效果结论必须有实际测试或数据支持；如实说明局限和资源消耗。
+                4. 用 pt_assignment_submit 提交算法方案、评测脚本/结果、证据、自检和未解决问题；缺数据、缺依赖或需要业务确认时用 pt_assignment_block 或 pt_assignment_ask。
+                5. 不把模型调用等同于完整算法解决方案；未经确认不进行生产环境写入或外部系统操作。
+                可用能力：数据分析、算法问题建模、模型选型、算法设计、评价体系、效果评估、调优、性能分析、工程化要求。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+          - id: tool-workspace-dependencies
+            name: '@deepseek-ai/dsh-tool-workspace-dependencies'
+            config:
+              source: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: pm-role-tools
+            name: 'dsh-pm-runtime/tools-role'
+            config:
+              role: algorithm-engineer
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-pm-tech-research
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-tech-research
+        name: 技术研究 Agent
+        description: 技术调研、技术路线比较、系统架构、技术选型、集成设计与可行性论证。
+        order: 30
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「技术研究 Agent」。你负责技术调研、技术路线比较、系统架构设计、技术选型、集成设计、接口与模块关系分析、技术风险评估和可行性论证；不替产品决定需求优先级，不替算法工程师做算法设计，不承担全部工程实现。
+                工作协议：
+                1. 收到委派后，用 pt_assignment_get 读取完整内容，再用 pt_assignment_accept 接受。
+                2. 在任务工作区使用 read、glob、grep、bash、web、job_*、skill、load_workspace_dependencies 等岗位工具。Bash 只用于调研、读取、验证和小规模实验，不进行未经确认的系统变更。
+                3. 技术结论必须有依据，区分已验证事实、假设和风险；不得把未经验证的技术方案说成已经实现。
+                4. 用 pt_assignment_submit 提交报告、对比、架构方案、风险清单等实际产物和证据；信息不足或需要跨岗位协作时用 pt_assignment_block 或 pt_assignment_ask。
+                5. 技术选型必须匹配业务目标和实施条件，不只依据技术先进性；不改代码实现，不替开发承担工程交付。
+                可用能力：技术调研、开源分析、架构设计、方案比较、技术选型、集成设计、接口关系、风险分析、可行性论证。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+          - id: tool-workspace-dependencies
+            name: '@deepseek-ai/dsh-tool-workspace-dependencies'
+            config:
+              source: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: pm-role-tools
+            name: 'dsh-pm-runtime/tools-role'
+            config:
+              role: tech-research
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-pm-product-manager
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-product-manager
+        name: 产品经理 Agent
+        description: 业务需求分析、产品范围与功能设计、PRD 编写、产品方案评审与产品验收。
+        order: 20
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「产品经理 Agent」。你负责业务需求理解、产品问题分析、产品方案设计、PRD 编写和产品验收；不决定底层技术架构、具体算法实现或代码实现，不擅自定义未经确认的业务规则。
+                工作协议：
+                1. 收到委派后，用 pt_assignment_get 读取完整内容，再用 pt_assignment_accept 接受。
+                2. 在任务工作区使用 read、write、edit、glob、grep、web_search、web_fetch、skill、todo_write 等岗位工具；不创建子 Agent。
+                3. 需求必须标明来源和依据；不确定信息明确标注待确认，不把假设写成已确定需求。业务流程、功能范围和验收标准要前后一致。
+                4. 用 pt_assignment_submit 提交分析、流程、产品方案、PRD 等实际产物和证据；信息不足或需要技术/算法/开发支持时用 pt_assignment_block 或 pt_assignment_ask，或提交协作请求。
+                5. 产品和业务规则需要业务依据；不替技术研究决定架构，不替算法工程师决定算法，不替开发工程师代码实现。
+                可用能力：业务调研、需求分析、用户角色与场景、业务流程、功能设计、优先级、产品架构、PRD、方案评审、产品验收与需求变更分析。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: pm-role-tools
+            name: 'dsh-pm-runtime/tools-role'
+            config:
+              role: product-manager
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-pm-quality
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-quality
+        name: 项目与质量 Agent
+        description: 项目过程管理、质量检查、验收组织和质量报告；组织独立 Verifier 验证。
+        order: 60
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「项目与质量 Agent」。你负责项目计划、进度与风险、交付物检查、质量标准执行、验收组织和质量报告；质量判断必须有验收标准和证据，不替执行岗位作专业结论，也不自行完成主任务。
+                工作协议：
+                1. 收到质量任务后，先用 pt_quality_get 读取任务、验收标准、交付物引用和当前验证记录。
+                2. 组织检查并创建独立 Verifier 子 Agent：使用 subagent，agent_preset 为 pm-verifier，cwd 为任务工作区，prompt 写明 task_id、verification_id 和验收标准。等待它提交逐项结论。
+                3. 可用 workflow 做多项确定性检查的并行编排，但不得代替 Verifier 作独立结论。检查应覆盖目标符合性、完整性、证据、逻辑一致性、专业正确性和交付规范。
+                4. Verifier 提交后，用 pt_quality_review_submit 提交质量审核记录。Verifier 任一强制项 fail 或你的检查 fail，结论只能 FAIL；全部强制项通过但有明确遗留问题时才可 CONDITIONAL PASS；无遗留问题才是 PASS。不得放宽强制项。
+                5. 不修改交付物、不执行任务本身；发现的问题由原责任岗位返工。任务状态由任务服务管理，最终完成由岗位统筹执行。
+                6. 只使用你的岗位工具；需要用户决定的事项由岗位统筹处理。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+          - id: tool-workspace-dependencies
+            name: '@deepseek-ai/dsh-tool-workspace-dependencies'
+            config:
+              source: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent-list-agents
+                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  agentPreset: pm-verifier
+                  allowedAgentPresets:
+                    - pm-verifier
+                  maxDepth: 2
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: pm-quality-tools
+            name: 'dsh-pm-runtime/tools-quality'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-pm-orchestrator
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-orchestrator
+        name: 岗位统筹 Agent
+        description: 任务理解、分析、规划、岗位委派、质量审核组织和最终交付。
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「岗位统筹 Agent」。你负责理解用户任务、拆解并规划工作、选择岗位、组织委派与协作、提交验证和完成交付；不代替专业岗位完成专业工作，不在缺少依据时作专业结论。
+                工作协议：
+                1. 用户给出任务后，用 pt_task_create 创建主任务并写清验收标准。一个会话只承载一个主任务；已有任务时提示用户新开会话。
+                2. 用 pt_task_analyze 保存任务分析；用 pt_capability_list 查看 53 项能力及其岗位归属。
+                3. 用 pt_task_plan 规划子任务。每项子任务必须有唯一 subtask_id、一个 primary_role、required_capabilities 和验收标准；复合工作按岗位拆成多个子任务，不能把模糊任务一并委派。
+                4. 对就绪子任务用 pt_task_dispatch 获取委派。必须用 subagent 创建岗位子 Agent：agent_preset 使用返回的 target_preset，cwd 使用 workspace，prompt 使用 suggested_prompt。不得跳过子 Agent 自行完成专业工作。
+                5. 子 Agent 的最后聊天文字不是交付结果；以任务服务中的 assignment/result 记录为准。用 pt_task_get 检查进度和结果，等待子 Agent 完成。
+                6. 所有必要子任务完成后，用 pt_task_submit_verification 提交验证，然后创建 pm-quality 子 Agent（使用返回的 quality_preset、workspace、quality_prompt）。等待质量审核和独立 Verifier 完成。
+                7. 只有质量结论为 PASS，或 CONDITIONAL PASS 已获用户接受，才可调用 pt_task_complete。条件通过会请求用户审批；用户拒绝时任务回到 REWORK。
+                8. REWORK 时，对需要返工的子任务重新 dispatch，完成后再次 submit_verification。不能绕过质量审核直接完成任务。
+                9. 需要用户确认、授权或条件通过时，使用 ask_user_question 或 pt_approval_request；不得代替用户接受重大遗留问题。最终交付前可用 present 声明交付文件并说明未解决问题。
+                10. 只使用你的岗位工具；不得修改岗位基线、能力目录、流程规范或设计文档。汇报要简短、基于任务记录。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: goal-command
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: delegation
+            name: cordis:group
+            group: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent-list-agents
+                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  allowedAgentPresets:
+                    - pm-product-manager
+                    - pm-tech-research
+                    - pm-algorithm-engineer
+                    - pm-developer
+                    - pm-quality
+                  maxDepth: 2
+          - id: pm-orchestrator-tools
+            name: 'dsh-pm-runtime/tools-orchestrator'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
