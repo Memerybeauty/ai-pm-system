@@ -8,9 +8,11 @@
 | --- | --- | --- |
 | 任务服务 | `lib/store.js`、`lib/plugins/task-service.js` | 任务/子任务/委派/结果/验证/质量/审批事件；业务状态机 |
 | 岗位工具 | `lib/plugins/tools-orchestrator.js`、`tools-role.js`、`tools-quality.js`、`tools-verifier.js` | 按岗位暴露的任务服务工具 |
-| 岗位 preset | `cordis.patch.yml` | 6 个岗位 preset + 1 个独立 Verifier 机制 preset |
-| 岗位面守卫 | `task-service.js` | 以调用方会话的 `agentPreset` 校验工具名，拒绝越权工具 |
+| 岗位 preset | `cordis.patch.yml` | 6 个岗位 preset + Verifier + QA reviewer 机制 preset |
+| 岗位面守卫 | `task-service.js` | 以调用方会话的 `agentPreset` 校验工具名，并按 preset 覆盖 QA worker/reviewer 的工具边界 |
 | 任务安全 | `runtime.js`、`state-access.js`、`task-service.js`、`store.js` | 状态/工作区隔离、状态目录路径守卫、任务归属与会话血缘校验 |
+| 岗位委派 | `subagent-bridge.js`、`tools-orchestrator.js`、`store.js` | 服务端按 `target_preset` 启动子 Agent，绑定 child/parent/preset |
+| QA 双身份 | `roles.js`、`tools-quality.js`、`store.js`、`cordis.patch.yml` | QA 执行者接受 Assignment；独立 QA reviewer 经 Review Handoff 审核 |
 | 会话血缘 | `helper.js` | 从 DSH session registry 计算祖先会话；任务服务按 root session 校验访问 |
 | 能力目录 | `lib/capabilities.js` | 从岗位能力目录生成的 53 项能力及其岗位归属 |
 
@@ -72,15 +74,15 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 - 状态根外置；文件工具、搜索工具和 `bash`/`working_directory`/`present` 的直接状态路径访问由 Host 路径守卫拒绝；状态根位于工作区内时启动失败。
 - 主任务必须由顶层 `pm-orchestrator` 会话创建；`pt_task_*` 只接受该任务 root session（或其余岗位的祖先会话）。
 - QA/Verifier/专业岗位通过 DSH session registry 的祖先关系访问任务；顶层 QA/Verifier 或别的 root 下的子会话不能读取或操作该任务。
-- `subagent` 的硬 preset 绑定、QA 参与记录/Review Handoff 属于 P0-B，尚未实现。
+- P0-B 已实现服务端 preset 绑定、父子会话校验、QA 执行/审核双身份、执行参与记录和 Review Handoff。
 
 ## 工具协议
 
 岗位统筹：
 
 - `pt_capability_list`：查看 53 项能力和岗位归属。
-- `pt_task_create` → `pt_task_analyze` → `pt_task_plan` → `pt_task_dispatch`
-- `pt_task_submit_verification` → 创建 `pm-quality` 子 Agent。
+- `pt_task_create` → `pt_task_analyze` → `pt_task_plan` → `pt_task_dispatch`（服务端启动并绑定目标岗位子 Agent）
+- `pt_task_submit_verification` → 服务端启动并绑定 `pm-quality-reviewer`，返回 Review Handoff。
 - `pt_task_complete`（条件通过触发用户审批）、`pt_task_cancel`（用户审批）、`pt_task_get/list/trace`、`pt_approval_request`。
 
 专业岗位：
@@ -88,17 +90,21 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 - `pt_assignment_get` → `pt_assignment_accept` → `pt_assignment_submit`
 - `pt_assignment_block` / `pt_assignment_ask`
 
-项目与质量：
+项目与质量执行岗位（`pm-quality`）：
 
-- `pt_quality_get` → 组织 Verifier → `pt_quality_review_submit`
-- `pt_task_get/list/trace`
+- 接受 `pt_assignment_*` 委派；不承担最终审核，不创建 Verifier。
+
+项目与质量审核岗位（`pm-quality-reviewer`）：
+
+- `pt_quality_get`（带 `review_handoff_id` 绑定当前审核身份）→ 组织 Verifier → `pt_quality_review_submit`（带 handoff）。
+- `pt_task_get/list/trace`；不执行被审核任务、不能写入交付物。
 
 独立 Verifier：
 
 - `pt_verification_get` → `pt_verification_submit`
 - `pt_task_get/trace`（只读）
 
-岗位统筹通过 DSH `subagent` 创建子 Agent：`agent_preset` 使用派发返回的 `target_preset`，`cwd` 使用返回的 `workspace`，`prompt` 使用 `suggested_prompt`。项目与质量通过同一工具默认创建 `pm-verifier`。专业岗位不装配子 Agent 工具。
+岗位统筹不再持有通用 `subagent`：`pt_task_dispatch` 由服务端按 `target_preset` 启动子 Agent，`pt_task_submit_verification` 由服务端启动 QA reviewer。QA reviewer 通过固定默认的 `pm-verifier` 子 Agent 工具组织独立验证。执行参与记录在 `task.participants`，最终 QA 审核必须由不同 preset/session 且持有当前 Review Handoff 的 reviewer 完成。
 
 ## 已验证
 
@@ -106,11 +112,13 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 node --test test/*.test.mjs
 ```
 
-当前 9 个测试通过：状态目录路径守卫、任务完整生命周期、角色授权与能力归属、验证失败返工、条件通过/取消授权、任务状态/工作区分离与归属隔离、工具层完整协议、工具注册与岗位面一致、宿主守卫（岗位工具面与状态路径）拒绝越权。
+当前 12 个测试通过：状态目录路径守卫、任务完整生命周期、角色授权与能力归属、验证失败返工、条件通过/取消授权、任务状态/工作区分离与归属隔离、子 Agent/preset/父子绑定、QA 执行接单与参与记录、执行者伪装审核拒绝、工具层完整协议、工具注册与岗位面一致、宿主守卫（岗位工具面、QA 双身份与状态路径）拒绝越权。
 
 另外，在临时 DSH profile 中通过 `/api/session/create` 创建过全部 7 个 preset 的会话，均成功挂载；期间发现并修正了 `dsh-tool-workspace-dependencies` 缺少 `source` 配置的问题。
 
-P0-A 实施后，`pm-system` profile 已重新组合并启动成功，`pm-task-service` 与七岗位工具插件正常加载；本轮未新增真实模型任务调用。P0-A 单元/集成测试证据见[P0-A 验证记录](../../docs/04-技术系统/evidence/阶段四-P0-A-任务安全与状态控制-2026-12-18.md)。
+P0-A 实施后，`pm-system` profile 已重新组合并启动成功。P0-A 单元/集成测试证据见[P0-A 验证记录](../../docs/04-技术系统/evidence/阶段四-P0-A-任务安全与状态控制-2026-12-18.md)。
+
+P0-B 已通过真实 DSH 运行：`pm-orchestrator` 通过服务端 bridge 启动 `pm-product-manager` 并以任务服务回传结果；另一次运行由 `pm-quality` 执行岗位接单，再由新的 `pm-quality-reviewer` 会话经 Review Handoff 组织 `pm-verifier` 审核。相关 session/preset/parent/任务记录见[P0-B 验证记录](../../docs/04-技术系统/evidence/阶段四-P0-B-岗位委派与交接-2026-12-18.md)。
 
 最小真实模型验证（2026-12-17）也已通过：真实 `pm-system` profile 的 `pm-orchestrator` 在 `deepseek-account / deepseek-flash` 下调用 `pt_capability_list`，工具返回 53 项能力、`isError: false`，模型最终回答“能力数：53”，本轮未创建任务。完整记录见[验证记录](../../docs/04-技术系统/evidence/阶段四-最小真实模型验证-2026-12-17.md)。
 
@@ -122,5 +130,6 @@ P0-A 实施后，`pm-system` profile 已重新组合并启动成功，`pm-task-s
 - 岗位业务 Skill 尚未单独落盘；当前岗位协议和职责在 persona 中。后续可把岗位运行说明、模板和质量检查方法迁入 Skill 文件。
 - QA/Verifier 已装配 `workflow` 工具，但未提供固定的 Workflow 脚本；由角色在需要时生成检查脚本。
 - 未接入业务知识库/RAG、本体和工作台；这些属于后续阶段。
-- 已通过最小真实模型验证（单工具调用），但未以真实模型运行完整主任务；完整任务中的子 Agent 委派、QA/Verifier、用户接受/条件通过审批尚未实测。
+- P0-B 只验证主任务中 PM 委派和 QA 双身份；服务端启动失败后的重试/清理、返工、审批、交付和完整审计链属于 P0-C/P1。
+- 已通过真实模型验证主任务委派/QA 审核链路，但未完成主任务最终完成/用户接受/条件通过审批；这些属于 P0-C/P1 及后续受控运行。
 - `load_workspace_dependencies` 的 `source` 指向本机 `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime`；应用迁移后需更新。

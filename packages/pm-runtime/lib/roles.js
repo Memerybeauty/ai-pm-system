@@ -8,9 +8,12 @@ export const ROLE_PRESETS = Object.freeze({
   verifier: 'pm-verifier',
 })
 
-export const PRESET_ROLES = Object.freeze(
-  Object.fromEntries(Object.entries(ROLE_PRESETS).map(([role, preset]) => [preset, role])),
-)
+export const REVIEWER_PRESET = 'pm-quality-reviewer'
+
+export const PRESET_ROLES = Object.freeze({
+  ...Object.fromEntries(Object.entries(ROLE_PRESETS).map(([role, preset]) => [preset, role])),
+  [REVIEWER_PRESET]: 'project-quality',
+})
 
 export const PROFESSIONAL_ROLES = Object.freeze([
   'product-manager',
@@ -53,6 +56,8 @@ const SEARCH_TOOLS = ['glob', 'grep']
 const WEB_TOOLS = ['web_search', 'web_fetch']
 const JOB_TOOLS = ['job_list', 'job_output', 'job_kill']
 const SUBAGENT_TOOLS = ['subagent', 'send_message', 'list_agents', 'interrupt_agent']
+const SUBAGENT_CONTROL_TOOLS = ['send_message', 'list_agents', 'interrupt_agent']
+const QUALITY_REVIEW_TOOLS = ['pt_quality_get', 'pt_quality_review_submit', 'pt_task_get', 'pt_task_list', 'pt_task_trace']
 
 export const ROLE_TOOL_ALLOW = Object.freeze({
   orchestrator: Object.freeze([
@@ -70,7 +75,7 @@ export const ROLE_TOOL_ALLOW = Object.freeze({
     'schedule_delete',
     'schedule_update',
     'ask_user_question',
-    ...SUBAGENT_TOOLS,
+    ...SUBAGENT_CONTROL_TOOLS,
     'pt_task_create',
     'pt_task_analyze',
     'pt_task_plan',
@@ -141,11 +146,8 @@ export const ROLE_TOOL_ALLOW = Object.freeze({
     'load_workspace_dependencies',
     ...SUBAGENT_TOOLS,
     'workflow',
-    'pt_quality_get',
-    'pt_quality_review_submit',
-    'pt_task_get',
-    'pt_task_list',
-    'pt_task_trace',
+    ...QUALITY_REVIEW_TOOLS,
+    ...ASSIGNMENT_TOOLS,
   ]),
   verifier: Object.freeze([
     ...READ_TOOLS,
@@ -157,6 +159,32 @@ export const ROLE_TOOL_ALLOW = Object.freeze({
     'pt_verification_submit',
     'pt_task_get',
     'pt_task_trace',
+  ]),
+})
+
+/** Preset-scoped boundaries; QA execution and QA review share the role but not the identity. */
+export const PRESET_TOOL_ALLOW = Object.freeze({
+  [ROLE_PRESETS['project-quality']]: Object.freeze([
+    ...READ_TOOLS,
+    ...WRITE_TOOLS,
+    ...SEARCH_TOOLS,
+    ...WEB_TOOLS,
+    'bash',
+    ...JOB_TOOLS,
+    'skill',
+    'todo_write',
+    'load_workspace_dependencies',
+    ...ASSIGNMENT_TOOLS,
+  ]),
+  [REVIEWER_PRESET]: Object.freeze([
+    ...READ_TOOLS,
+    ...SEARCH_TOOLS,
+    ...WEB_TOOLS,
+    'skill',
+    'todo_write',
+    'workflow',
+    ...SUBAGENT_TOOLS,
+    ...QUALITY_REVIEW_TOOLS,
   ]),
 })
 

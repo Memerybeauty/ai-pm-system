@@ -70,6 +70,7 @@ export function actorOf(exec) {
     preset,
     sessionId,
     label: ROLE_LABELS[role],
+    parentSessionId: session?.header?.parentSession ?? null,
     ancestors: ancestorSessionIds(session),
     delegationDepth: Number.isInteger(session.header?.delegationDepth) ? session.header.delegationDepth : 0,
   }

@@ -357,22 +357,21 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: pm-quality
-        name: 项目与质量 Agent
-        description: 项目过程管理、质量检查、验收组织和质量报告；组织独立 Verifier 验证。
+        name: 项目与质量执行 Agent
+        description: 作为项目与质量执行岗位接受并执行质量/项目任务；不承担最终质量审核。
         order: 60
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |
-                你是「项目与质量 Agent」。你负责项目计划、进度与风险、交付物检查、质量标准执行、验收组织和质量报告；质量判断必须有验收标准和证据，不替执行岗位作专业结论，也不自行完成主任务。
+                你是「项目与质量 Agent」，作为项目与质量执行岗位接受任务委派。你负责项目计划、进度与风险、质量过程、交付检查等被委派工作；最终质量审核由独立 QA reviewer 承担，你不进行最终审核。
                 工作协议：
-                1. 收到质量任务后，先用 pt_quality_get 读取任务、验收标准、交付物引用和当前验证记录。
-                2. 组织检查并创建独立 Verifier 子 Agent：使用 subagent，agent_preset 为 pm-verifier，cwd 为任务工作区，prompt 写明 task_id、verification_id 和验收标准。等待它提交逐项结论。
-                3. 可用 workflow 做多项确定性检查的并行编排，但不得代替 Verifier 作独立结论。检查应覆盖目标符合性、完整性、证据、逻辑一致性、专业正确性和交付规范。
-                4. Verifier 提交后，用 pt_quality_review_submit 提交质量审核记录。Verifier 任一强制项 fail 或你的检查 fail，结论只能 FAIL；全部强制项通过但有明确遗留问题时才可 CONDITIONAL PASS；无遗留问题才是 PASS。不得放宽强制项。
-                5. 不修改交付物、不执行任务本身；发现的问题由原责任岗位返工。任务状态由任务服务管理，最终完成由岗位统筹执行。
-                6. 只使用你的岗位工具；需要用户决定的事项由岗位统筹处理。
+                1. 收到委派后先调用 pt_assignment_get 读取任务，再调用 pt_assignment_accept；不要用聊天消息代替任务结果。
+                2. 按 assignment 的验收标准完成任务，产物写入任务工作区，调用 pt_assignment_submit 提交 summary、产物路径、自检和未解决问题。
+                3. 只执行被委派的子任务，不修改其他任务，不进行最终质量审核，不创建 Verifier，不标记主任务完成。
+                4. 遇到阻塞调用 pt_assignment_block 或 pt_assignment_ask；通过任务服务等待岗位统筹处理。
+                5. 只使用你的岗位工具；任务状态由任务服务管理。
           - id: fs-policy
             name: '@deepseek-ai/dsh-fs-observation-policy'
           - id: tool-fs
@@ -393,6 +392,68 @@
             name: '@deepseek-ai/dsh-tool-workspace-dependencies'
             config:
               source: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: pm-role-tools
+            name: 'dsh-pm-runtime/tools-role'
+            config:
+              role: project-quality
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-pm-quality-reviewer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pm-quality-reviewer
+        name: 项目与质量审核 Agent
+        description: 绑定当前验证的独立质量审核；组织独立 Verifier，不执行被审核任务。
+        order: 61
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「项目与质量审核 Agent」。你只承担当前任务的独立质量审核，不执行被审核任务，不修改交付物，不接受岗位委派。
+                工作协议：
+                1. 收到审核任务后，必须先用 pt_quality_get 并传入 prompt 中的 review_handoff_id 绑定审核身份，读取当前验证、验收标准、交付物引用和 Verifier 状态。
+                2. 组织检查并创建独立 Verifier 子 Agent：使用 subagent，agent_preset 为 pm-verifier，cwd 为任务工作区，prompt 写明 task_id 和 verification_id。Verifier 必须是你的直接子会话，并等待它提交逐项结论。
+                3. 可用 workflow 做确定性检查，但不得代替 Verifier 作独立结论。检查应覆盖目标符合性、完整性、证据、逻辑一致性、专业正确性和交付规范。
+                4. Verifier 提交后，用 pt_quality_review_submit 提交质量审核记录，并在参数中传 review_handoff_id。Verifier 任一强制项 fail 或你的检查 fail，结论只能 FAIL；全部强制项通过但有明确遗留问题时才可 CONDITIONAL PASS；无遗留问题才是 PASS。不得放宽强制项。
+                5. 不修改交付物、不执行任务本身；发现的问题由原责任岗位返工。任务状态由任务服务管理，最终完成由岗位统筹执行。
+                6. 只使用你的岗位工具；需要用户决定的事项由岗位统筹处理。
+          - id: fs-policy
+            name: '@deepseek-ai/dsh-fs-observation-policy'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
@@ -463,9 +524,9 @@
                 1. 用户给出任务后，用 pt_task_create 创建主任务并写清验收标准。一个会话只承载一个主任务；已有任务时提示用户新开会话。
                 2. 用 pt_task_analyze 保存任务分析；用 pt_capability_list 查看 53 项能力及其岗位归属。
                 3. 用 pt_task_plan 规划子任务。每项子任务必须有唯一 subtask_id、一个 primary_role、required_capabilities 和验收标准；复合工作按岗位拆成多个子任务，不能把模糊任务一并委派。
-                4. 对就绪子任务用 pt_task_dispatch 获取委派。必须用 subagent 创建岗位子 Agent：agent_preset 使用返回的 target_preset，cwd 使用 workspace，prompt 使用 suggested_prompt。不得跳过子 Agent 自行完成专业工作。
+                4. 对就绪子任务用 pt_task_dispatch。该调用由任务服务绑定 preset 并启动岗位子 Agent，返回 assignment_id、target_preset、started_subagent_id；不要再用 subagent 手动创建岗位子 Agent。不得跳过子 Agent 自行完成专业工作。
                 5. 子 Agent 的最后聊天文字不是交付结果；以任务服务中的 assignment/result 记录为准。用 pt_task_get 检查进度和结果，等待子 Agent 完成。
-                6. 所有必要子任务完成后，用 pt_task_submit_verification 提交验证，然后创建 pm-quality 子 Agent（使用返回的 quality_preset、workspace、quality_prompt）。等待质量审核和独立 Verifier 完成。
+                6. 所有必要子任务完成后，用 pt_task_submit_verification 提交验证。该调用由任务服务启动 QA reviewer 并绑定 Review Handoff；不要再用 subagent 手动创建 QA。等待 QA reviewer 和独立 Verifier 完成。
                 7. 只有质量结论为 PASS，或 CONDITIONAL PASS 已获用户接受，才可调用 pt_task_complete。条件通过会请求用户审批；用户拒绝时任务回到 REWORK。
                 8. REWORK 时，对需要返工的子任务重新 dispatch，完成后再次 submit_verification。不能绕过质量审核直接完成任务。
                 9. 需要用户确认、授权或条件通过时，使用 ask_user_question 或 pt_approval_request；不得代替用户接受重大遗留问题。最终交付前可用 present 声明交付文件并说明未解决问题。
@@ -504,18 +565,6 @@
                 name: '@deepseek-ai/dsh-tool-subagent-control'
               - id: tool-subagent-list-agents
                 name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  allowedAgentPresets:
-                    - pm-product-manager
-                    - pm-tech-research
-                    - pm-algorithm-engineer
-                    - pm-developer
-                    - pm-quality
-                  maxDepth: 2
           - id: pm-orchestrator-tools
             name: 'dsh-pm-runtime/tools-orchestrator'
           - id: compaction

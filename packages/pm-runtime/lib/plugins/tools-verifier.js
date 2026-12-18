@@ -32,6 +32,10 @@ export function apply(ctx) {
       const task = await (await store()).getTask(args.task_id, actor)
       const verification = task.verifications.find((item) => item.verification_id === (args.verification_id ?? task.current_verification_id))
       if (!verification) throw new Error('当前任务没有可验证的验证记录')
+      if (verification.verification_id !== task.current_verification_id) throw new Error('只能读取当前验证记录')
+      if (!verification.reviewer_session_id || actor.parentSessionId !== verification.reviewer_session_id) {
+        throw new Error('Verifier 必须是当前 QA reviewer 的直接子会话')
+      }
       return {
         task_id: task.task_id,
         title: task.title,

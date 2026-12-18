@@ -2,9 +2,10 @@ import { CAPABILITIES } from '../capabilities.js'
 import { tool, obj, arrayOf, requireCaller } from '../helper.js'
 import { PROFESSIONAL_ROLES, ROLE_LABELS, ROLE_PRESETS } from '../roles.js'
 import { STATUS, getTaskStore } from '../store.js'
+import { startPresetSubagent } from '../subagent-bridge.js'
 
 export const name = 'pm-tools-orchestrator'
-export const inject = ['tools', 'approval']
+export const inject = ['tools', 'approval', 'subagents']
 
 const criteriaItem = {
   type: 'object',
@@ -159,7 +160,7 @@ export function apply(ctx) {
 
   register(tool({
     name: 'pt_task_dispatch',
-    description: '为一个就绪子任务创建委派（仅岗位统筹）。返回 assignment_id、target_preset、workspace、suggested_prompt。随后必须用 subagent 工具，以 target_preset 作为 agent_preset、workspace 作为 cwd、suggested_prompt 作为 prompt 创建岗位子 Agent。',
+    description: '为一个就绪子任务创建委派并启动服务端绑定的岗位子 Agent（仅岗位统筹）。返回 assignment_id、target_preset、workspace、started_subagent_id。不要再用 subagent 手动创建该岗位子 Agent。',
     parameters: obj({
       task_id: { type: 'string' },
       subtask_id: { type: 'string' },
@@ -167,20 +168,51 @@ export function apply(ctx) {
     async execute(args, exec) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
-      return store.dispatchSubtask(args, actor)
+      const result = await store.dispatchSubtask(args, actor)
+      const childId = await startPresetSubagent({
+        ctx,
+        exec,
+        preset: result.target_preset,
+        cwd: result.workspace,
+        prompt: result.suggested_prompt,
+        label: `岗位委派 ${result.subtask_id} → ${result.target_preset}`,
+      })
+      await store.recordDispatchChild({
+        task_id: args.task_id,
+        assignment_id: result.assignment_id,
+        child_session_id: childId,
+      }, actor)
+      const { suggested_prompt: _prompt, ...rest } = result
+      return { ...rest, started_subagent_id: childId }
     },
   }))
 
   register(tool({
     name: 'pt_task_submit_verification',
-    description: '在所有必要子任务完成并提交结果后，提交主任务验证（仅岗位统筹）。任务进入 VERIFYING。返回 quality_prompt；随后创建 pm-quality 子 Agent 做质量审核。',
+    description: '在所有必要子任务完成并提交结果后，提交主任务验证并启动服务端绑定的 QA reviewer（仅岗位统筹）。任务进入 VERIFYING。不要再用 subagent 手动创建 QA。',
     parameters: obj({
       task_id: { type: 'string' },
     }, ['task_id']),
     async execute(args, exec) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
-      return store.submitVerification(args, actor)
+      const result = await store.submitVerification(args, actor)
+      const childId = await startPresetSubagent({
+        ctx,
+        exec,
+        preset: result.quality_preset,
+        cwd: result.workspace,
+        prompt: result.quality_prompt,
+        label: `质量审核 ${result.verification_id}`,
+      })
+      const bound = await store.recordReviewerSession({
+        task_id: args.task_id,
+        verification_id: result.verification_id,
+        review_handoff_id: result.review_handoff_id,
+        reviewer_session_id: childId,
+      }, actor)
+      const { quality_prompt: _prompt, ...rest } = result
+      return { ...rest, ...bound, started_subagent_id: childId }
     },
   }))
 

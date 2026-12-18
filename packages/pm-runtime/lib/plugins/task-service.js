@@ -1,5 +1,5 @@
 import { setSessionRegistry } from '../helper.js'
-import { PRESET_ROLES, ROLE_LABELS, ROLE_TOOL_ALLOW } from '../roles.js'
+import { PRESET_ROLES, PRESET_TOOL_ALLOW, ROLE_LABELS, ROLE_TOOL_ALLOW } from '../roles.js'
 import { stateRoot } from '../runtime.js'
 import { createStatePathGuard } from '../state-access.js'
 import { getTaskStore } from '../store.js'
@@ -22,7 +22,7 @@ export async function apply(ctx) {
     const preset = exec.agent?.session?.header?.agentPreset
     const role = PRESET_ROLES[preset]
     if (!role) return undefined
-    const allowed = ROLE_TOOL_ALLOW[role]
+    const allowed = PRESET_TOOL_ALLOW[preset] ?? ROLE_TOOL_ALLOW[role]
     if (!allowed || !allowed.includes(exec.name)) {
       return `权限拒绝：${ROLE_LABELS[role]}（${preset}）不具备工具 ${exec.name}`
     }

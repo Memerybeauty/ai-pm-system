@@ -9,7 +9,7 @@ import * as qualityTools from '../lib/plugins/tools-quality.js'
 import * as verifierTools from '../lib/plugins/tools-verifier.js'
 import { setSessionRegistry } from '../lib/helper.js'
 
-function fakeContext() {
+function fakeContext(services = {}) {
   const tools = new Map()
   return {
     ctx: {
@@ -20,7 +20,7 @@ function fakeContext() {
         },
         guard() { return () => {} },
       },
-      get() { return undefined },
+      get(name) { return services[name] },
     },
     tools,
   }
@@ -40,8 +40,8 @@ function fakeExec(sessionId, preset, parentSession) {
   return { agent: { session }, callId: 'test-call' }
 }
 
-async function loadTools(plugin, config) {
-  const fake = fakeContext()
+async function loadTools(plugin, config, services) {
+  const fake = fakeContext(services)
   await plugin.apply(fake.ctx, config)
   return fake.tools
 }
@@ -65,7 +65,14 @@ test('通过工具层走通完整任务协议', async (t) => {
     await rm(base, { recursive: true, force: true })
   })
 
-  const orchestrator = await loadTools(orchestratorTools)
+  const starts = []
+  const subagents = {
+    async startActivation(payload) {
+      starts.push(payload)
+      return { childId: payload.request.agentPreset === 'pm-product-manager' ? 's-pm-tools' : 's-qa-tools' }
+    },
+  }
+  const orchestrator = await loadTools(orchestratorTools, undefined, { subagents })
   const role = await loadTools(roleTools, { role: 'product-manager' })
   const quality = await loadTools(qualityTools)
   const verifier = await loadTools(verifierTools)
@@ -89,8 +96,10 @@ test('通过工具层走通完整任务协议', async (t) => {
     }],
   }, orchExec)
   const dispatched = await orchestrator.get('pt_task_dispatch').execute({ task_id: taskId, subtask_id: 'S-01' }, orchExec)
+  assert.equal(dispatched.started_subagent_id, 's-pm-tools')
+  assert.equal(dispatched.suggested_prompt, undefined)
 
-  const pmExec = fakeExec('s-pm-tools', 'pm-product-manager', orchExec.agent.session.id)
+  const pmExec = fakeExec(dispatched.started_subagent_id, 'pm-product-manager', orchExec.agent.session.id)
   await role.get('pt_assignment_get').execute({ task_id: taskId, assignment_id: dispatched.assignment_id }, pmExec)
   await role.get('pt_assignment_accept').execute({ task_id: taskId, assignment_id: dispatched.assignment_id }, pmExec)
   await mkdir(dispatched.output_dir, { recursive: true })
@@ -106,7 +115,13 @@ test('通过工具层走通完整任务协议', async (t) => {
   }, pmExec)
 
   const submitted = await orchestrator.get('pt_task_submit_verification').execute({ task_id: taskId }, orchExec)
-  const qaExec = fakeExec('s-qa-tools', 'pm-quality', orchExec.agent.session.id)
+  assert.equal(submitted.started_subagent_id, 's-qa-tools')
+  const qaExec = fakeExec(submitted.started_subagent_id, 'pm-quality-reviewer', orchExec.agent.session.id)
+  await quality.get('pt_quality_get').execute({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+  }, qaExec)
   await verifier.get('pt_verification_submit').execute({
     task_id: taskId,
     verification_id: submitted.verification_id,
@@ -115,6 +130,7 @@ test('通过工具层走通完整任务协议', async (t) => {
   const review = await quality.get('pt_quality_review_submit').execute({
     task_id: taskId,
     verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
     checks: [{ name: '完整性', result: 'pass' }],
     residual_issues: [],
   }, qaExec)
@@ -122,6 +138,14 @@ test('通过工具层走通完整任务协议', async (t) => {
   const completed = await orchestrator.get('pt_task_complete').execute({ task_id: taskId }, orchExec)
   assert.equal(completed.completed, true)
   assert.equal(completed.task_status, 'COMPLETED')
+  const finalTask = await orchestrator.get('pt_task_get').execute({ task_id: taskId }, orchExec)
+  assert.equal(finalTask.status, 'COMPLETED')
+  assert.equal(finalTask.subtasks[0].assignments[0].result.status, 'done')
+  assert.equal(finalTask.verifications[0].review_handoff_status, 'USED')
+  assert.deepEqual(starts.map((item) => item.request.agentPreset), ['pm-product-manager', 'pm-quality-reviewer'])
+  assert.equal(starts[0].request.parent, orchExec.agent)
+  assert.equal(starts[0].request.cwd, dispatched.workspace)
+  assert.equal(starts[1].request.parent, orchExec.agent)
 
   // The capability catalog tool is role-aware.
   const catalog = await orchestrator.get('pt_capability_list').execute({ role: 'product-manager' }, orchExec)

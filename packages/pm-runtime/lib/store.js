@@ -3,6 +3,7 @@ import path from 'node:path'
 import { CAPABILITIES } from './capabilities.js'
 import {
   PROFESSIONAL_ROLES,
+  REVIEWER_PRESET,
   ROLE_LABELS,
   ROLE_PRESETS,
 } from './roles.js'
@@ -329,6 +330,7 @@ export class TaskStore {
         quality_reviews: [],
         current_quality_review_id: null,
         approvals: [],
+        participants: [],
         flags: { awaiting_user_acceptance: false, requires_human: false },
         rework_round: 0,
         created_at: nowIso(),
@@ -471,6 +473,9 @@ export class TaskStore {
         rework_of: reworkOf,
         status: 'DISPATCHED',
         session_id: null,
+        parent_session_id: actor.sessionId,
+        child_session_id: null,
+        child_started_at: null,
         output_dir: outputDir,
         created_at: nowIso(),
       }
@@ -516,6 +521,9 @@ export class TaskStore {
       const assignment = this._latestAssignment(task, input.assignment_id, input.subtask_id, input.task_id)
       const subtask = task.subtasks.find((item) => item.subtask_id === assignment.subtask_id) ?? null
       requireRole(actor, assignment.to_role, 'pt_assignment_get')
+      if (assignment.child_session_id !== null && assignment.child_session_id !== actor.sessionId) {
+        throw new Error('只有被委派的子 Agent 会话可以读取该委派')
+      }
       if (assignment.session_id !== null && assignment.session_id !== actor.sessionId) {
         throw new Error('只有接受该委派的会话可以读取该委派')
       }
@@ -555,12 +563,40 @@ export class TaskStore {
     return assignment
   }
 
+  async recordDispatchChild(input, actor) {
+    requireRole(actor, 'orchestrator', 'pt_task_dispatch_start')
+    return this.withLock(async () => {
+      const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_dispatch_start')
+      const assignment = this._latestAssignment(task, input.assignment_id, undefined, input.task_id)
+      if (!input.child_session_id) throw new Error('缺少子 Agent session id')
+      if (assignment.child_session_id !== null && assignment.child_session_id !== input.child_session_id) {
+        throw new Error('委派已绑定其他子 Agent 会话')
+      }
+      assignment.child_session_id = input.child_session_id
+      assignment.child_started_at ??= nowIso()
+      task.revision += 1
+      await this._writeTask(task)
+      await this._appendEvent(task.task_id, 'assignment.child_started', actor, {
+        assignment_id: assignment.assignment_id,
+        subtask_id: assignment.subtask_id,
+        child_session_id: input.child_session_id,
+        target_preset: assignment.target_preset,
+      })
+      return clone({ task_id: task.task_id, assignment_id: assignment.assignment_id, child_session_id: assignment.child_session_id, target_preset: assignment.target_preset })
+    })
+  }
+
   async acceptAssignment(input, actor) {
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
       requireTaskMember(task, actor, 'pt_assignment_accept')
       const assignment = this._latestAssignment(task, input.assignment_id, undefined, input.task_id)
       requireRole(actor, assignment.to_role, 'pt_assignment_accept')
+      if (!assignment.child_session_id) throw new Error('该委派未绑定子 Agent 会话，不能接受')
+      if (assignment.child_session_id !== actor.sessionId) throw new Error('只有被委派的子 Agent 会话可以接受该委派')
+      if (assignment.target_preset !== actor.preset) throw new Error(`子 Agent preset 与目标岗位不一致：${actor.preset}`)
+      if (assignment.parent_session_id !== actor.parentSessionId) throw new Error('子 Agent 父子会话关系与委派不一致')
       const subtask = task.subtasks.find((item) => item.subtask_id === assignment.subtask_id)
       if (assignment.status === 'ACCEPTED' && assignment.session_id === actor.sessionId) {
         return clone({ task_id: task.task_id, assignment_id: assignment.assignment_id, status: assignment.status, task_status: task.status, subtask_status: subtask.status })
@@ -575,12 +611,32 @@ export class TaskStore {
       if (task.status === STATUS.READY || task.status === STATUS.WAITING) task.status = STATUS.EXECUTING
       subtask.status = STATUS.EXECUTING
       subtask.updated_at = nowIso()
+      let participant = null
+      if (actor.role === 'project-quality') {
+        task.participants ??= []
+        participant = task.participants.find((item) => item.session_id === actor.sessionId && item.assignment_id === assignment.assignment_id) ?? null
+        if (!participant) {
+          participant = {
+            participant_id: newId('QP'),
+            task_id: task.task_id,
+            role: actor.role,
+            preset: actor.preset,
+            session_id: actor.sessionId,
+            parent_session_id: actor.parentSessionId,
+            assignment_id: assignment.assignment_id,
+            mode: 'execution',
+            started_at: nowIso(),
+          }
+          task.participants.push(participant)
+        }
+      }
       task.revision += 1
       await this._writeTask(task)
       await this._appendEvent(task.task_id, 'assignment.accepted', actor, {
         assignment_id: assignment.assignment_id,
         subtask_id: assignment.subtask_id,
         task_status: task.status,
+        participant_id: participant?.participant_id ?? null,
       })
       return clone({ task_id: task.task_id, assignment_id: assignment.assignment_id, status: assignment.status, task_status: task.status, subtask_status: subtask.status })
     })
@@ -693,6 +749,11 @@ export class TaskStore {
         verifier_session_id: null,
         verified_at: null,
         quality_review_id: null,
+        review_handoff_id: newId('RH'),
+        reviewer_preset: REVIEWER_PRESET,
+        reviewer_session_id: null,
+        review_handoff_status: 'OPEN',
+        review_handoff_issued_at: nowIso(),
         created_at: nowIso(),
       }
       task.verifications.push(verification)
@@ -702,22 +763,98 @@ export class TaskStore {
       task.flags.awaiting_user_acceptance = false
       task.revision += 1
       await this._writeTask(task)
-      await this._appendEvent(task.task_id, 'verification.created', actor, { verification_id: verification.verification_id, rework_round: task.rework_round })
+      await this._appendEvent(task.task_id, 'verification.created', actor, {
+        verification_id: verification.verification_id,
+        rework_round: task.rework_round,
+        review_handoff_id: verification.review_handoff_id,
+      })
       const qualityPrompt = [
-        `你是${ROLE_LABELS['project-quality']}。任务 ID：${task.task_id}，验证 ID：${verification.verification_id}。`,
+        `你是项目与质量审核 Agent。任务 ID：${task.task_id}，验证 ID：${verification.verification_id}，Review Handoff：${verification.review_handoff_id}。`,
         `工作区：${task.workspace}。`,
-        `调用 pt_quality_get(task_id="${task.task_id}") 读取验收标准、交付物引用和当前验证记录。`,
-        `组织质量检查；必须通过 subagent 创建 pm-verifier 子 Agent 完成独立验证，并把任务 ID 和验证 ID 告诉它。`,
-        `等待 Verifier 提交逐项结论后，调用 pt_quality_review_submit(task_id="${task.task_id}", ... ) 提交你的质量审核记录。不得放宽强制项。`,
-        '最后用简短消息汇报；不要修改交付物，也不要自行标记任务完成。',
+        `先调用 pt_quality_get(task_id="${task.task_id}", verification_id="${verification.verification_id}", review_handoff_id="${verification.review_handoff_id}") 绑定审核身份，读取验收标准、交付物引用和当前验证记录。`,
+        `组织质量检查；必须通过 subagent 创建 pm-verifier 子 Agent 完成独立验证，并把任务 ID 和验证 ID 告诉它。Verifier 是你的直接子会话。`,
+        `等待 Verifier 提交逐项结论后，调用 pt_quality_review_submit(task_id="${task.task_id}", verification_id="${verification.verification_id}", review_handoff_id="${verification.review_handoff_id}", ... ) 提交质量审核记录。不得放宽强制项。`,
+        '最后用简短消息汇报；不要修改交付物，不要执行被审核任务，也不要自行标记任务完成。',
       ].join('\n')
       return clone({
         task_id: task.task_id,
         verification_id: verification.verification_id,
         status: task.status,
         workspace: task.workspace,
-        quality_preset: ROLE_PRESETS['project-quality'],
+        quality_preset: REVIEWER_PRESET,
+        review_handoff_id: verification.review_handoff_id,
         quality_prompt: qualityPrompt,
+      })
+    })
+  }
+
+  async recordReviewerSession(input, actor) {
+    requireRole(actor, 'orchestrator', 'pt_task_submit_verification_start')
+    return this.withLock(async () => {
+      const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_submit_verification_start')
+      const verification = task.verifications.find((item) => item.verification_id === input.verification_id)
+      if (!verification) throw new Error('验证记录不存在')
+      if (verification.verification_id !== task.current_verification_id) throw new Error('只能绑定当前验证记录')
+      if (verification.review_handoff_id !== input.review_handoff_id) throw new Error('Review Handoff 不匹配')
+      if (!input.reviewer_session_id) throw new Error('缺少 QA reviewer session id')
+      if (verification.reviewer_session_id !== null && verification.reviewer_session_id !== input.reviewer_session_id) {
+        throw new Error('当前验证已绑定其他 QA reviewer 会话')
+      }
+      const alreadyBound = verification.reviewer_session_id === input.reviewer_session_id
+      verification.reviewer_session_id = input.reviewer_session_id
+      verification.review_handoff_status = 'BOUND'
+      if (!alreadyBound) {
+        task.revision += 1
+        await this._writeTask(task)
+        await this._appendEvent(task.task_id, 'reviewer.bound', actor, {
+          verification_id: verification.verification_id,
+          review_handoff_id: verification.review_handoff_id,
+          reviewer_session_id: input.reviewer_session_id,
+          reviewer_preset: verification.reviewer_preset,
+        })
+      }
+      return clone({
+        task_id: task.task_id,
+        verification_id: verification.verification_id,
+        review_handoff_id: verification.review_handoff_id,
+        reviewer_session_id: verification.reviewer_session_id,
+      })
+    })
+  }
+
+  async bindReviewer(input, actor) {
+    requireRole(actor, 'project-quality', 'pt_quality_get')
+    if (actor.preset !== REVIEWER_PRESET) throw new Error('权限拒绝：只有 QA reviewer 会话可以绑定 Review Handoff')
+    return this.withLock(async () => {
+      const task = await this._readTask(input.task_id)
+      requireTaskMember(task, actor, 'pt_quality_get')
+      const verification = task.verifications.find((item) => item.verification_id === (input.verification_id ?? task.current_verification_id))
+      if (!verification) throw new Error('当前任务没有验证记录')
+      if (verification.verification_id !== task.current_verification_id) throw new Error('只能绑定当前验证记录')
+      if (verification.review_handoff_id !== input.review_handoff_id) throw new Error('Review Handoff 不匹配')
+      if (verification.review_handoff_status === 'USED') throw new Error('Review Handoff 已使用')
+      if (verification.reviewer_session_id !== null && verification.reviewer_session_id !== actor.sessionId) {
+        throw new Error('当前验证已绑定其他 QA reviewer 会话')
+      }
+      const alreadyBound = verification.reviewer_session_id === actor.sessionId
+      verification.reviewer_session_id = actor.sessionId
+      verification.review_handoff_status = 'BOUND'
+      if (!alreadyBound) {
+        task.revision += 1
+        await this._writeTask(task)
+        await this._appendEvent(task.task_id, 'reviewer.bound', actor, {
+          verification_id: verification.verification_id,
+          review_handoff_id: verification.review_handoff_id,
+          reviewer_session_id: actor.sessionId,
+          reviewer_preset: actor.preset,
+        })
+      }
+      return clone({
+        task_id: task.task_id,
+        verification_id: verification.verification_id,
+        review_handoff_id: verification.review_handoff_id,
+        reviewer_session_id: verification.reviewer_session_id,
       })
     })
   }
@@ -730,6 +867,9 @@ export class TaskStore {
       if (task.status !== STATUS.VERIFYING) throw new Error(`任务状态 ${task.status} 不能提交验证结果`)
       const verification = task.verifications.find((item) => item.verification_id === input.verification_id)
       if (!verification) throw new Error(`验证记录不存在：${input.verification_id}`)
+      if (verification.verification_id !== task.current_verification_id) throw new Error('只能提交当前验证记录')
+      if (!verification.reviewer_session_id) throw new Error('QA reviewer 尚未绑定当前验证')
+      if (actor.parentSessionId !== verification.reviewer_session_id) throw new Error('Verifier 必须是当前 QA reviewer 的直接子会话')
       if (verification.verifier_results !== null) throw new Error('该验证记录已提交过结果')
       if (!Array.isArray(input.criteria_results) || input.criteria_results.length === 0) throw new Error('criteria_results 不能为空')
       const byCriterion = new Map(verification.criteria.map((criterion) => [criterion.id, criterion]))
@@ -776,12 +916,23 @@ export class TaskStore {
 
   async submitQualityReview(input, actor) {
     requireRole(actor, 'project-quality', 'pt_quality_review_submit')
+    if (actor.preset !== REVIEWER_PRESET) throw new Error('权限拒绝：只有 QA reviewer 身份可以提交最终质量审核')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
       requireTaskMember(task, actor, 'pt_quality_review_submit')
       if (task.status !== STATUS.VERIFYING) throw new Error(`任务状态 ${task.status} 不能提交质量审核`)
       const verification = task.verifications.find((item) => item.verification_id === (input.verification_id ?? task.current_verification_id))
       if (!verification) throw new Error('当前任务没有验证记录')
+      if (verification.verification_id !== task.current_verification_id) throw new Error('只能审核当前验证记录')
+      if (actor.parentSessionId !== task.root_session_id) throw new Error('QA reviewer 必须是任务统筹的直接子会话')
+      if (!input.review_handoff_id || verification.review_handoff_id !== input.review_handoff_id) throw new Error('Review Handoff 不匹配')
+      if (verification.review_handoff_status === 'USED') throw new Error('Review Handoff 已使用')
+      if (verification.reviewer_session_id !== actor.sessionId) {
+        throw new Error('当前 QA reviewer 会话未绑定该 Review Handoff')
+      }
+      if (task.participants.some((item) => item.mode === 'execution' && item.session_id === actor.sessionId)) {
+        throw new Error('权限拒绝：QA 执行参与者不能审核该任务')
+      }
       if (verification.verifier_results === null) throw new Error('独立 Verifier 尚未提交逐项结论，不能提交质量审核')
       const checks = objects(input.checks)
       for (const check of checks) {
@@ -801,6 +952,7 @@ export class TaskStore {
         quality_review_id: newId('Q'),
         task_id: task.task_id,
         verification_id: verification.verification_id,
+        review_handoff_id: verification.review_handoff_id,
         checks,
         residual_issues: residualIssues,
         summary: input.summary ?? '',
@@ -811,6 +963,8 @@ export class TaskStore {
       }
       task.quality_reviews.push(review)
       verification.quality_review_id = review.quality_review_id
+      verification.review_handoff_status = 'USED'
+      verification.reviewer_session_id = actor.sessionId
       task.current_quality_review_id = review.quality_review_id
       task.flags.awaiting_user_acceptance = finalVerdict === 'CONDITIONAL'
       if (finalVerdict === 'FAIL') {
@@ -826,6 +980,7 @@ export class TaskStore {
         final_verdict: finalVerdict,
         task_status: task.status,
         residual_issues: residualIssues,
+        review_handoff_id: verification.review_handoff_id,
       })
       return clone({
         task_id: task.task_id,
