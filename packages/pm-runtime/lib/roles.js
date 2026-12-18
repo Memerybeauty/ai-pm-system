@@ -83,6 +83,7 @@ export const ROLE_TOOL_ALLOW = Object.freeze({
     'pt_task_submit_verification',
     'pt_task_complete',
     'pt_task_cancel',
+    'pt_task_fail',
     'pt_task_get',
     'pt_task_list',
     'pt_task_trace',

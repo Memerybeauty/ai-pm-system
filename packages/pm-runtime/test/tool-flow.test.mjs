@@ -66,13 +66,20 @@ test('通过工具层走通完整任务协议', async (t) => {
   })
 
   const starts = []
+  const interrupts = []
   const subagents = {
     async startActivation(payload) {
       starts.push(payload)
       return { childId: payload.request.agentPreset === 'pm-product-manager' ? 's-pm-tools' : 's-qa-tools' }
     },
+    async interrupt(agentId, options) {
+      interrupts.push({ agentId, options })
+    },
   }
-  const orchestrator = await loadTools(orchestratorTools, undefined, { subagents })
+  const orchestrator = await loadTools(orchestratorTools, undefined, {
+    subagents,
+    approval: { request: async () => 'allowed-once' },
+  })
   const role = await loadTools(roleTools, { role: 'product-manager' })
   const quality = await loadTools(qualityTools)
   const verifier = await loadTools(verifierTools)
@@ -151,4 +158,30 @@ test('通过工具层走通完整任务协议', async (t) => {
   const catalog = await orchestrator.get('pt_capability_list').execute({ role: 'product-manager' }, orchExec)
   assert.ok(catalog.capabilities.some((capability) => capability.id === 'PM-01'))
   assert.ok(catalog.capabilities.every((capability) => capability.role === 'product-manager'))
+
+  // A canceled task interrupts its active child session; the task history is retained.
+  const orchExec2 = fakeExec('s-orch-tools-cancel', 'pm-orchestrator')
+  const created2 = await orchestrator.get('pt_task_create').execute({
+    title: '取消清理测试',
+    goal: '验证取消时中断子会话',
+    acceptance_criteria: [{ id: 'AC-1', text: '未完成' }],
+  }, orchExec2)
+  await orchestrator.get('pt_task_analyze').execute({ task_id: created2.task_id, summary: '分析' }, orchExec2)
+  await orchestrator.get('pt_task_plan').execute({
+    task_id: created2.task_id,
+    subtasks: [{
+      subtask_id: 'S-01',
+      task_goal: '等待取消',
+      primary_role: 'product-manager',
+      required_capabilities: ['PM-01'],
+      acceptance_criteria: [{ id: 'SC-1', text: '未完成' }],
+    }],
+  }, orchExec2)
+  const dispatched2 = await orchestrator.get('pt_task_dispatch').execute({ task_id: created2.task_id, subtask_id: 'S-01' }, orchExec2)
+  const canceled = await orchestrator.get('pt_task_cancel').execute({ task_id: created2.task_id, reason: 'P0-C 取消清理测试' }, orchExec2)
+  assert.equal(canceled.cancelled, true)
+  assert.equal(canceled.task_status, 'CANCELLED')
+  assert.ok(interrupts.some((item) => item.agentId === dispatched2.started_subagent_id))
+  const canceledTask = await orchestrator.get('pt_task_get').execute({ task_id: created2.task_id }, orchExec2)
+  assert.equal(canceledTask.status, 'CANCELLED')
 })

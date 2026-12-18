@@ -16,12 +16,12 @@ const verifier = (sessionId = 's-verifier', reviewerSessionId = 's-qa-reviewer',
 })
 const child = (actor, rootSessionId) => ({ ...actor, parentSessionId: rootSessionId, ancestors: [rootSessionId] })
 
-async function createStore(t) {
+async function createStore(t, options = {}) {
   const base = await mkdtemp(path.join(os.tmpdir(), 'pm-runtime-store-'))
   const root = path.join(base, 'state')
   const workspace = path.join(base, 'workspace')
   t.after(() => rm(base, { recursive: true, force: true }))
-  return { root, workspace, store: new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 }) }
+  return { root, workspace, store: new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3, ...options }) }
 }
 
 async function createPlannedTask(store, sessionId = 's-orchestrator') {
@@ -104,6 +104,30 @@ async function passVerification(store, taskId, orchestratorActor, reviewerSessio
     criteria_results: [{ criterion_id: 'AC-1', result: 'pass', evidence_refs: ['ev-1'] }],
   }, verifier(verifierSessionId, reviewer.sessionId, orchestratorActor.sessionId))
   return { ...submitted, reviewer }
+}
+
+async function failVerification(store, taskId, orchestratorActor, reviewerSessionId = 's-qa-fail', verifierSessionId = 's-verifier-fail') {
+  const submitted = await store.submitVerification({ task_id: taskId }, orchestratorActor)
+  const reviewer = qualityReviewer(reviewerSessionId, orchestratorActor.sessionId)
+  await store.recordReviewerSession({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    reviewer_session_id: reviewer.sessionId,
+  }, orchestratorActor)
+  await store.submitVerifierResults({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    criteria_results: [{ criterion_id: 'AC-1', result: 'fail', evidence_refs: ['ev-fail'] }],
+  }, verifier(verifierSessionId, reviewer.sessionId, orchestratorActor.sessionId))
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, reviewer)
+  return { submitted, reviewer, review }
 }
 
 test('任务生命周期、验证、完成与持久化', async (t) => {
@@ -250,6 +274,198 @@ test('验证失败触发返工并可在重新验证后完成', async (t) => {
   assert.equal(done.completed, true)
   const finalTask = await store.getTask(taskId, actor)
   assert.equal(finalTask.rework_round, 1)
+})
+
+test('QA FAIL 后无新返工结果不能再次验证，重启后仍被拒绝', async (t) => {
+  const { root, workspace, store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-bypass')
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-bypass'))
+  const { review } = await failVerification(store, taskId, actor, 's-qa-bypass', 's-ver-bypass')
+  assert.equal(review.final_verdict, 'FAIL')
+  assert.equal(review.task_status, STATUS.REWORK)
+
+  await assert.rejects(
+    store.submitVerification({ task_id: taskId }, actor),
+    /至少完成一次返工/,
+  )
+  const reopened = new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 })
+  await assert.rejects(
+    reopened.submitVerification({ task_id: taskId }, actor),
+    /至少完成一次返工/,
+  )
+  const persisted = await reopened.getTask(taskId, actor)
+  assert.equal(persisted.rework_required, true)
+  assert.ok(persisted.rework_started_at)
+})
+
+test('返工执行失败后可重新派发并重新验证', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-retry')
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-retry-1'))
+  const { review } = await failVerification(store, taskId, actor, 's-qa-retry', 's-ver-retry')
+  assert.equal(review.final_verdict, 'FAIL')
+
+  const rework = await store.dispatchSubtask({ task_id: taskId, subtask_id: 'S-01' }, actor)
+  assert.ok(rework.rework_of)
+  const failedPm = child(productManager('s-pm-retry-2'), actor.sessionId)
+  await store.recordDispatchChild({ task_id: taskId, assignment_id: rework.assignment_id, child_session_id: failedPm.sessionId }, actor)
+  await store.acceptAssignment({ task_id: taskId, assignment_id: rework.assignment_id }, failedPm)
+  await store.submitResult({
+    task_id: taskId,
+    assignment_id: rework.assignment_id,
+    status: 'failed',
+    summary: '返工执行失败',
+    open_issues: ['需要重新执行'],
+  }, failedPm)
+
+  let current = await store.getTask(taskId, actor)
+  assert.equal(current.status, STATUS.REWORK)
+  assert.equal(current.subtasks[0].status, STATUS.FAILED)
+  assert.equal(current.subtasks[0].assignments.at(-1).status, 'FAILED')
+
+  const retry = await store.dispatchSubtask({ task_id: taskId, subtask_id: 'S-01' }, actor)
+  assert.ok(retry.rework_of)
+  assert.equal(retry.rework_context.quality_verdict, 'FAIL')
+  const retryTask = await store.getTask(taskId, actor)
+  const retryAssignment = retryTask.subtasks[0].assignments.at(-1)
+  assert.ok(retryAssignment.acceptance_criteria.some((item) => item.id === 'AC-1'))
+  assert.ok(retryAssignment.acceptance_criteria.some((item) => item.id === 'SC-1'))
+  const retryPm = child(productManager('s-pm-retry-3'), actor.sessionId)
+  await store.recordDispatchChild({ task_id: taskId, assignment_id: retry.assignment_id, child_session_id: retryPm.sessionId }, actor)
+  await store.acceptAssignment({ task_id: taskId, assignment_id: retry.assignment_id }, retryPm)
+  await mkdir(retry.output_dir, { recursive: true })
+  const resultPath = `assignments/${retry.assignment_id}/result.md`
+  await writeFile(path.join(retry.workspace, resultPath), '重新执行结果\n', 'utf8')
+  await store.submitResult({
+    task_id: taskId,
+    assignment_id: retry.assignment_id,
+    status: 'done',
+    summary: '返工重新执行完成',
+    artifacts: [resultPath],
+    evidence_refs: ['ev-retry'],
+  }, retryPm)
+
+  const second = await passVerification(store, taskId, actor, 's-qa-retry-2', 's-ver-retry-2')
+  const passReview = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: second.verification_id,
+    review_handoff_id: second.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, second.reviewer)
+  assert.equal(passReview.final_verdict, 'PASS')
+  const done = await store.completeTask({ task_id: taskId }, actor)
+  assert.equal(done.completed, true)
+  current = await store.getTask(taskId, actor)
+  assert.equal(current.rework_round, 1)
+  assert.equal(current.rework_required, false)
+})
+
+test('达到最大返工轮次后停止自动并可通过人工审批标记失败', async (t) => {
+  const { store } = await createStore(t, { maxReworkRounds: 1 })
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-limit')
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-limit'))
+  const { review } = await failVerification(store, taskId, actor, 's-qa-limit', 's-ver-limit')
+  assert.equal(review.final_verdict, 'FAIL')
+  let task = await store.getTask(taskId, actor)
+  assert.equal(task.flags.requires_human, true)
+  assert.equal(task.rework_round, 1)
+
+  await assert.rejects(
+    store.dispatchSubtask({ task_id: taskId, subtask_id: 'S-01' }, actor),
+    /返工轮次已达上限/,
+  )
+  await assert.rejects(
+    store.submitVerification({ task_id: taskId }, actor),
+    /返工轮次已达上限/,
+  )
+  const unauthorized = await store.failTask({ task_id: taskId, reason: '返工上限' }, actor)
+  assert.equal(unauthorized.failed, false)
+  assert.equal(unauthorized.requires_authorization, true)
+  const failed = await store.failTask({ task_id: taskId, reason: '返工上限' }, actor, { userAccepted: true })
+  assert.equal(failed.failed, true)
+  task = await store.getTask(taskId, actor)
+  assert.equal(task.status, STATUS.FAILED)
+  assert.equal(task.failure_reason, '返工上限')
+})
+
+test('子 Agent 和 QA reviewer 启动失败可回滚并重试', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-start-fail')
+  const firstDispatch = await store.dispatchSubtask({ task_id: taskId, subtask_id: 'S-01' }, actor)
+  const rolledBack = await store.failDispatchStart({
+    task_id: taskId,
+    assignment_id: firstDispatch.assignment_id,
+    error: '模拟启动失败',
+  }, actor)
+  assert.equal(rolledBack.assignment_status, 'FAILED')
+  assert.equal(rolledBack.subtask_status, STATUS.FAILED)
+
+  const retry = await store.dispatchSubtask({ task_id: taskId, subtask_id: 'S-01' }, actor)
+  const pm = child(productManager('s-pm-start-fail'), actor.sessionId)
+  await store.recordDispatchChild({ task_id: taskId, assignment_id: retry.assignment_id, child_session_id: pm.sessionId }, actor)
+  await store.acceptAssignment({ task_id: taskId, assignment_id: retry.assignment_id }, pm)
+  await mkdir(retry.output_dir, { recursive: true })
+  const resultPath = `assignments/${retry.assignment_id}/result.md`
+  await writeFile(path.join(retry.workspace, resultPath), '结果\n', 'utf8')
+  await store.submitResult({
+    task_id: taskId,
+    assignment_id: retry.assignment_id,
+    status: 'done',
+    summary: '完成',
+    artifacts: [resultPath],
+    evidence_refs: ['ev-1'],
+  }, pm)
+
+  const firstVerification = await store.submitVerification({ task_id: taskId }, actor)
+  const startFailed = await store.failReviewerStart({
+    task_id: taskId,
+    verification_id: firstVerification.verification_id,
+    error: '模拟 QA reviewer 启动失败',
+  }, actor)
+  assert.equal(startFailed.verification_status, 'START_FAILED')
+  assert.equal(startFailed.task_status, STATUS.EXECUTING)
+  assert.equal(startFailed.current_verification_id, null)
+
+  const verification = await passVerification(store, taskId, actor, 's-qa-start-fail', 's-ver-start-fail')
+  const passReview = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: verification.verification_id,
+    review_handoff_id: verification.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, verification.reviewer)
+  assert.equal(passReview.final_verdict, 'PASS')
+  const done = await store.completeTask({ task_id: taskId }, actor)
+  assert.equal(done.completed, true)
+})
+
+test('重启恢复未绑定子会话的委派和未绑定 reviewer 的验证', async (t) => {
+  const { root, workspace, store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-recover-dispatch')
+  const pendingDispatch = await store.dispatchSubtask({ task_id: taskId, subtask_id: 'S-01' }, actor)
+
+  const second = await createPlannedTask(store, 's-orch-recover-verify')
+  await dispatchAndSubmit(store, second.taskId, second.actor, productManager('s-pm-recover'))
+  const pendingVerification = await store.submitVerification({ task_id: second.taskId }, second.actor)
+
+  const reopened = new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 })
+  const result = await reopened.recoverStaleRecords()
+  assert.ok(result.recovered.some((item) => item.kind === 'assignment' && item.assignment_id === pendingDispatch.assignment_id))
+  assert.ok(result.recovered.some((item) => item.kind === 'verification' && item.verification_id === pendingVerification.verification_id))
+
+  const dispatchTask = await reopened.getTask(taskId, actor)
+  assert.equal(dispatchTask.subtasks[0].assignments[0].status, 'FAILED')
+  assert.equal(dispatchTask.subtasks[0].status, STATUS.FAILED)
+  const event = (await reopened.traceTask(taskId, actor)).events.find((item) => item.type === 'assignment.recovered_failed')
+  assert.ok(event)
+
+  const verifyTask = await reopened.getTask(second.taskId, second.actor)
+  assert.equal(verifyTask.status, STATUS.EXECUTING)
+  assert.equal(verifyTask.current_verification_id, null)
+  assert.equal(verifyTask.verifications[0].status, 'START_FAILED')
+  assert.equal(verifyTask.verifications[0].review_handoff_status, 'CANCELLED')
+  assert.ok(verifyTask.verifications[0].start_failure)
 })
 
 test('条件通过需要接受，取消需要用户授权', async (t) => {

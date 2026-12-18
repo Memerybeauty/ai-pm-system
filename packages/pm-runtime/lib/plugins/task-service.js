@@ -15,7 +15,8 @@ export const inject = ['tools']
  * allowlist, even if a host-level tool leaks into the same profile.
  */
 export async function apply(ctx) {
-  await getTaskStore()
+  const store = await getTaskStore()
+  await store.recoverStaleRecords()
   setSessionRegistry(() => ctx.get?.('sessions') ?? ctx.sessions)
   ctx.tools.guard(createStatePathGuard(stateRoot()))
   ctx.tools.guard((exec) => {

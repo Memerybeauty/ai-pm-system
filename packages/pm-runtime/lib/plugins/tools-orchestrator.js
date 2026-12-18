@@ -56,6 +56,35 @@ export function apply(ctx) {
     })
     return outcome
   }
+  const interruptTaskChildren = async (exec, task) => {
+    const subagents = ctx.get?.('subagents') ?? ctx.subagents
+    if (!subagents || typeof subagents.interrupt !== 'function') {
+      return { interrupted: [], note: 'DSH subagents 服务不可用，未中断子会话' }
+    }
+    const ids = new Set()
+    for (const subtask of task.subtasks ?? []) {
+      for (const assignment of subtask.assignments ?? []) {
+        if (['DISPATCHED', 'ACCEPTED', 'BLOCKED'].includes(assignment.status) && assignment.child_session_id) {
+          ids.add(assignment.child_session_id)
+        }
+      }
+    }
+    if (task.status === STATUS.VERIFYING) {
+      const verification = (task.verifications ?? []).find((item) => item.verification_id === task.current_verification_id)
+      if (verification?.reviewer_session_id) ids.add(verification.reviewer_session_id)
+      if (verification?.verifier_session_id) ids.add(verification.verifier_session_id)
+    }
+    const interrupted = []
+    for (const agentId of ids) {
+      try {
+        await subagents.interrupt(agentId, { kind: 'ancestor', agent: exec.agent })
+        interrupted.push({ agent_id: agentId, interrupted: true })
+      } catch (error) {
+        interrupted.push({ agent_id: agentId, interrupted: false, error: String(error?.message ?? error) })
+      }
+    }
+    return { interrupted }
+  }
 
   register(tool({
     name: 'pt_capability_list',
@@ -169,14 +198,24 @@ export function apply(ctx) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
       const result = await store.dispatchSubtask(args, actor)
-      const childId = await startPresetSubagent({
-        ctx,
-        exec,
-        preset: result.target_preset,
-        cwd: result.workspace,
-        prompt: result.suggested_prompt,
-        label: `岗位委派 ${result.subtask_id} → ${result.target_preset}`,
-      })
+      let childId
+      try {
+        childId = await startPresetSubagent({
+          ctx,
+          exec,
+          preset: result.target_preset,
+          cwd: result.workspace,
+          prompt: result.suggested_prompt,
+          label: `岗位委派 ${result.subtask_id} → ${result.target_preset}`,
+        })
+      } catch (error) {
+        await store.failDispatchStart({
+          task_id: args.task_id,
+          assignment_id: result.assignment_id,
+          error: String(error?.message ?? error),
+        }, actor)
+        throw error
+      }
       await store.recordDispatchChild({
         task_id: args.task_id,
         assignment_id: result.assignment_id,
@@ -197,14 +236,24 @@ export function apply(ctx) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
       const result = await store.submitVerification(args, actor)
-      const childId = await startPresetSubagent({
-        ctx,
-        exec,
-        preset: result.quality_preset,
-        cwd: result.workspace,
-        prompt: result.quality_prompt,
-        label: `质量审核 ${result.verification_id}`,
-      })
+      let childId
+      try {
+        childId = await startPresetSubagent({
+          ctx,
+          exec,
+          preset: result.quality_preset,
+          cwd: result.workspace,
+          prompt: result.quality_prompt,
+          label: `质量审核 ${result.verification_id}`,
+        })
+      } catch (error) {
+        await store.failReviewerStart({
+          task_id: args.task_id,
+          verification_id: result.verification_id,
+          error: String(error?.message ?? error),
+        }, actor)
+        throw error
+      }
       const bound = await store.recordReviewerSession({
         task_id: args.task_id,
         verification_id: result.verification_id,
@@ -253,7 +302,30 @@ export function apply(ctx) {
       const store = await getTaskStore()
       const outcome = await askApproval(exec, 'pt_task_cancel', `取消任务 ${args.task_id}：${args.reason}`)
       if (outcome !== 'allowed-once') return { cancelled: false, approval_outcome: outcome }
-      return store.cancelTask(args, actor, { userAccepted: true })
+      const before = await store.getTask(args.task_id, actor)
+      const result = await store.cancelTask(args, actor, { userAccepted: true })
+      const cleanup = await interruptTaskChildren(exec, before)
+      return { ...result, interrupted: cleanup.interrupted }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_fail',
+    description: '将主任务标记为 FAILED（仅岗位统筹，必须经用户审批）。用于不可恢复或达到返工上限时的人工决定；会中断当前活动的岗位/审核子会话并保留全部历史。',
+    parameters: obj({
+      task_id: { type: 'string' },
+      reason: { type: 'string' },
+    }, ['task_id', 'reason']),
+    timeoutMs: 600000,
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const outcome = await askApproval(exec, 'pt_task_fail', `失败任务 ${args.task_id}：${args.reason}`)
+      if (outcome !== 'allowed-once') return { failed: false, approval_outcome: outcome }
+      const before = await store.getTask(args.task_id, actor)
+      const result = await store.failTask(args, actor, { userAccepted: true })
+      const cleanup = await interruptTaskChildren(exec, before)
+      return { ...result, interrupted: cleanup.interrupted }
     },
   }))
 

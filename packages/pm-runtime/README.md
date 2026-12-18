@@ -13,6 +13,7 @@
 | 任务安全 | `runtime.js`、`state-access.js`、`task-service.js`、`store.js` | 状态/工作区隔离、状态目录路径守卫、任务归属与会话血缘校验 |
 | 岗位委派 | `subagent-bridge.js`、`tools-orchestrator.js`、`store.js` | 服务端按 `target_preset` 启动子 Agent，绑定 child/parent/preset |
 | QA 双身份 | `roles.js`、`tools-quality.js`、`store.js`、`cordis.patch.yml` | QA 执行者接受 Assignment；独立 QA reviewer 经 Review Handoff 审核 |
+| 返工与恢复 | `store.js`、`tools-orchestrator.js`、`task-service.js` | QA FAIL 返工门槛、轮次上限、失败重试、启动失败回滚、重启恢复、取消/失败中断子会话 |
 | 会话血缘 | `helper.js` | 从 DSH session registry 计算祖先会话；任务服务按 root session 校验访问 |
 | 能力目录 | `lib/capabilities.js` | 从岗位能力目录生成的 53 项能力及其岗位归属 |
 
@@ -75,6 +76,7 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 - 主任务必须由顶层 `pm-orchestrator` 会话创建；`pt_task_*` 只接受该任务 root session（或其余岗位的祖先会话）。
 - QA/Verifier/专业岗位通过 DSH session registry 的祖先关系访问任务；顶层 QA/Verifier 或别的 root 下的子会话不能读取或操作该任务。
 - P0-B 已实现服务端 preset 绑定、父子会话校验、QA 执行/审核双身份、执行参与记录和 Review Handoff。
+- P0-C 已实现 QA FAIL 后强制返工、返工轮次上限、返工失败可重试、启动失败回滚、任务服务启动恢复和取消/失败时子会话中断。
 
 ## 工具协议
 
@@ -83,7 +85,7 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 - `pt_capability_list`：查看 53 项能力和岗位归属。
 - `pt_task_create` → `pt_task_analyze` → `pt_task_plan` → `pt_task_dispatch`（服务端启动并绑定目标岗位子 Agent）
 - `pt_task_submit_verification` → 服务端启动并绑定 `pm-quality-reviewer`，返回 Review Handoff。
-- `pt_task_complete`（条件通过触发用户审批）、`pt_task_cancel`（用户审批）、`pt_task_get/list/trace`、`pt_approval_request`。
+- `pt_task_complete`（条件通过触发用户审批）、`pt_task_cancel`（用户审批）、`pt_task_fail`（用户审批，标记 FAILED）、`pt_task_get/list/trace`、`pt_approval_request`。
 
 专业岗位：
 
@@ -106,19 +108,23 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 
 岗位统筹不再持有通用 `subagent`：`pt_task_dispatch` 由服务端按 `target_preset` 启动子 Agent，`pt_task_submit_verification` 由服务端启动 QA reviewer。QA reviewer 通过固定默认的 `pm-verifier` 子 Agent 工具组织独立验证。执行参与记录在 `task.participants`，最终 QA 审核必须由不同 preset/session 且持有当前 Review Handoff 的 reviewer 完成。
 
+REWORK 流程：QA FAIL 后任务设置 `rework_required`，必须重新 dispatch 并提交**新返工结果**后才能再次 submit verification；返工委派继承任务级验收标准并携带上一轮失败项。返工 Assignment `FAILED` 后可再次派发。达到最大返工轮次后设置 `requires_human`，停止自动 dispatch/验证；用户审批后可 `pt_task_fail` 或 `pt_task_cancel`。
+
 ## 已验证
 
 ```sh
 node --test test/*.test.mjs
 ```
 
-当前 12 个测试通过：状态目录路径守卫、任务完整生命周期、角色授权与能力归属、验证失败返工、条件通过/取消授权、任务状态/工作区分离与归属隔离、子 Agent/preset/父子绑定、QA 执行接单与参与记录、执行者伪装审核拒绝、工具层完整协议、工具注册与岗位面一致、宿主守卫（岗位工具面、QA 双身份与状态路径）拒绝越权。
+当前 17 个测试通过：状态目录路径守卫、任务完整生命周期、角色授权与能力归属、验证失败返工、条件通过/取消授权、任务状态/工作区分离与归属隔离、子 Agent/preset/父子绑定、QA 执行接单与参与记录、执行者伪装审核拒绝、QA FAIL 后禁止绕过返工、返工失败重派、最大返工轮次人工决定、子 Agent/reviewer 启动失败回滚、重启恢复、工具层完整协议（含取消中断子会话）、工具注册与岗位面一致、宿主守卫（岗位工具面、QA 双身份与状态路径）拒绝越权。
 
 另外，在临时 DSH profile 中通过 `/api/session/create` 创建过全部 7 个 preset 的会话，均成功挂载；期间发现并修正了 `dsh-tool-workspace-dependencies` 缺少 `source` 配置的问题。
 
 P0-A 实施后，`pm-system` profile 已重新组合并启动成功。P0-A 单元/集成测试证据见[P0-A 验证记录](../../docs/04-技术系统/evidence/阶段四-P0-A-任务安全与状态控制-2026-12-18.md)。
 
 P0-B 已通过真实 DSH 运行：`pm-orchestrator` 通过服务端 bridge 启动 `pm-product-manager` 并以任务服务回传结果；另一次运行由 `pm-quality` 执行岗位接单，再由新的 `pm-quality-reviewer` 会话经 Review Handoff 组织 `pm-verifier` 审核。相关 session/preset/parent/任务记录见[P0-B 验证记录](../../docs/04-技术系统/evidence/阶段四-P0-B-岗位委派与交接-2026-12-18.md)。
+
+P0-C 已通过真实 DSH 运行：`T-20261218-8902cdce` 首轮 QA/Verifier 判 FAIL，任务进入 REWORK；新的 PM 子会话在返工委派中携带失败上下文并重新提交；第二轮 QA/Verifier 判 PASS，`residual_issues=[]`。另一次真实调用确认 QA FAIL 后不返工直接 submit verification 被拒。见[P0-C 验证记录](../../docs/04-技术系统/evidence/阶段四-P0-C-返工与异常恢复-2026-12-18.md)。
 
 最小真实模型验证（2026-12-17）也已通过：真实 `pm-system` profile 的 `pm-orchestrator` 在 `deepseek-account / deepseek-flash` 下调用 `pt_capability_list`，工具返回 53 项能力、`isError: false`，模型最终回答“能力数：53”，本轮未创建任务。完整记录见[验证记录](../../docs/04-技术系统/evidence/阶段四-最小真实模型验证-2026-12-17.md)。
 
@@ -130,6 +136,6 @@ P0-B 已通过真实 DSH 运行：`pm-orchestrator` 通过服务端 bridge 启�
 - 岗位业务 Skill 尚未单独落盘；当前岗位协议和职责在 persona 中。后续可把岗位运行说明、模板和质量检查方法迁入 Skill 文件。
 - QA/Verifier 已装配 `workflow` 工具，但未提供固定的 Workflow 脚本；由角色在需要时生成检查脚本。
 - 未接入业务知识库/RAG、本体和工作台；这些属于后续阶段。
-- P0-B 只验证主任务中 PM 委派和 QA 双身份；服务端启动失败后的重试/清理、返工、审批、交付和完整审计链属于 P0-C/P1。
-- 已通过真实模型验证主任务委派/QA 审核链路，但未完成主任务最终完成/用户接受/条件通过审批；这些属于 P0-C/P1 及后续受控运行。
+- P0-C 已覆盖返工、返工失败重试、启动失败回滚和重启恢复；审批门禁、Project、交付物、完整审计链属于 P1。
+- 已通过真实模型验证主任务委派、QA 审核和 FAIL→REWORK→PASS 链路，但未完成主任务最终完成/用户接受/条件通过审批；这些属于 P1 及后续受控运行。
 - `load_workspace_dependencies` 的 `source` 指向本机 `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime`；应用迁移后需更新。

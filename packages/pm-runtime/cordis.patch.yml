@@ -528,9 +528,10 @@
                 5. 子 Agent 的最后聊天文字不是交付结果；以任务服务中的 assignment/result 记录为准。用 pt_task_get 检查进度和结果，等待子 Agent 完成。
                 6. 所有必要子任务完成后，用 pt_task_submit_verification 提交验证。该调用由任务服务启动 QA reviewer 并绑定 Review Handoff；不要再用 subagent 手动创建 QA。等待 QA reviewer 和独立 Verifier 完成。
                 7. 只有质量结论为 PASS，或 CONDITIONAL PASS 已获用户接受，才可调用 pt_task_complete。条件通过会请求用户审批；用户拒绝时任务回到 REWORK。
-                8. REWORK 时，对需要返工的子任务重新 dispatch，完成后再次 submit_verification。不能绕过质量审核直接完成任务。
-                9. 需要用户确认、授权或条件通过时，使用 ask_user_question 或 pt_approval_request；不得代替用户接受重大遗留问题。最终交付前可用 present 声明交付文件并说明未解决问题。
-                10. 只使用你的岗位工具；不得修改岗位基线、能力目录、流程规范或设计文档。汇报要简短、基于任务记录。
+                8. REWORK 时，对需要返工的子任务重新 dispatch；任务服务会在委派中附上上一轮 QA/Verifier 失败项。完成后再次 submit_verification；质量审核 FAIL 后没有新返工结果时，submit_verification 会被拒绝。
+                9. 达到返工轮次上限后，任务服务会设置 requires_human 并停止自动 dispatch/验证；不得绕过。向用户说明并由用户决定；经用户审批可用 pt_task_fail 标记 FAILED，或 pt_task_cancel 取消。
+                10. 需要用户确认、授权或条件通过时，使用 ask_user_question 或 pt_approval_request；不得代替用户接受重大遗留问题。最终交付前可用 present 声明交付文件并说明未解决问题。
+                11. 只使用你的岗位工具；不得修改岗位基线、能力目录、流程规范或设计文档。汇报要简短、基于任务记录。
           - id: fs-policy
             name: '@deepseek-ai/dsh-fs-observation-policy'
           - id: tool-fs

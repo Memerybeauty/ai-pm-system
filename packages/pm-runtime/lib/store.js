@@ -114,6 +114,55 @@ function requireTaskMember(task, actor, action) {
   }
 }
 
+function hasNewReworkResult(task) {
+  if (!task.rework_started_at) return false
+  return task.subtasks.some((subtask) => (subtask.assignments ?? []).some((assignment) => (
+    assignment.rework_of
+    && assignment.status === 'SUBMITTED'
+    && typeof assignment.submitted_at === 'string'
+    && assignment.submitted_at > task.rework_started_at
+  )))
+}
+
+function clearReworkRequirement(task) {
+  if (!task.rework_required) return
+  task.rework_required = false
+  task.rework_completed_at = nowIso()
+}
+
+function buildReworkContext(task) {
+  const review = task.quality_reviews.find((item) => item.quality_review_id === task.current_quality_review_id)
+    ?? task.quality_reviews.at(-1)
+    ?? null
+  const verification = task.verifications.find((item) => item.verification_id === task.current_verification_id)
+    ?? task.verifications.at(-1)
+    ?? null
+  const failedChecks = (Array.isArray(review?.checks) ? review.checks : [])
+    .filter((check) => check?.result === 'fail')
+    .map((check) => ({
+      name: String(check.name ?? '').slice(0, 200),
+      evidence: String(check.evidence ?? '').slice(0, 800),
+    }))
+  const verifierFailed = (Array.isArray(verification?.verifier_results) ? verification.verifier_results : [])
+    .filter((item) => item.result !== 'pass')
+    .map((item) => ({
+      criterion_id: item.criterion_id,
+      text: String(item.text ?? '').slice(0, 500),
+      result: item.result,
+      note: String(item.note ?? '').slice(0, 800),
+    }))
+  return {
+    rework_round: task.rework_round,
+    quality_review_id: review?.quality_review_id ?? null,
+    quality_verdict: review?.final_verdict ?? null,
+    quality_summary: String(review?.summary ?? '').slice(0, 1200),
+    residual_issues: (Array.isArray(review?.residual_issues) ? review.residual_issues : []).slice(0, 10),
+    failed_checks: failedChecks,
+    verifier_failed: verifierFailed,
+    task_acceptance_criteria: clone(task.acceptance_criteria),
+  }
+}
+
 async function readJsonFile(file, fallback) {
   try {
     return JSON.parse(await readFile(file, 'utf8'))
@@ -284,6 +333,55 @@ export class TaskStore {
       })
   }
 
+  async recoverStaleRecords() {
+    await this.init()
+    return this.withLock(async () => {
+      const tasks = await this._allTasks()
+      const recovered = []
+      for (const task of tasks) {
+        let changed = false
+        for (const subtask of task.subtasks ?? []) {
+          for (const assignment of subtask.assignments ?? []) {
+            if (assignment.status === 'DISPATCHED' && assignment.child_session_id === null) {
+              assignment.status = 'FAILED'
+              assignment.start_failure = { at: nowIso(), message: '任务服务重启恢复：委派未绑定子 Agent 会话' }
+              if (![STATUS.COMPLETED, STATUS.CANCELLED].includes(subtask.status)) subtask.status = STATUS.FAILED
+              changed = true
+              await this._appendEvent(task.task_id, 'assignment.recovered_failed', null, {
+                assignment_id: assignment.assignment_id,
+                subtask_id: subtask.subtask_id,
+                reason: 'dispatch_without_child_session',
+              })
+              recovered.push({ task_id: task.task_id, kind: 'assignment', assignment_id: assignment.assignment_id })
+            }
+          }
+        }
+        const verification = task.verifications?.find((item) => item.verification_id === task.current_verification_id)
+        if (verification && verification.status === 'OPEN' && verification.reviewer_session_id === null) {
+          verification.status = 'START_FAILED'
+          verification.review_handoff_status = 'CANCELLED'
+          verification.start_failure = { at: nowIso(), message: '任务服务重启恢复：验证未绑定 QA reviewer 会话' }
+          task.status = verification.previous_task_status ?? STATUS.EXECUTING
+          task.current_verification_id = verification.previous_verification_id ?? null
+          task.current_quality_review_id = verification.previous_quality_review_id ?? null
+          task.flags.awaiting_user_acceptance = verification.previous_awaiting_user_acceptance === true
+          changed = true
+          await this._appendEvent(task.task_id, 'verification.recovered_start_failed', null, {
+            verification_id: verification.verification_id,
+            reason: 'verification_without_reviewer_session',
+            restored_task_status: task.status,
+          })
+          recovered.push({ task_id: task.task_id, kind: 'verification', verification_id: verification.verification_id })
+        }
+        if (changed) {
+          task.revision += 1
+          await this._writeTask(task)
+        }
+      }
+      return { recovered }
+    })
+  }
+
   async createTask(input, actor) {
     requireRole(actor, 'orchestrator', 'pt_task_create')
     if (actor.delegationDepth > 0) {
@@ -333,6 +431,12 @@ export class TaskStore {
         participants: [],
         flags: { awaiting_user_acceptance: false, requires_human: false },
         rework_round: 0,
+        rework_required: false,
+        rework_started_at: null,
+        rework_source_quality_review_id: null,
+        rework_completed_at: null,
+        failed_at: null,
+        failure_reason: null,
         created_at: nowIso(),
         updated_at: nowIso(),
       }
@@ -429,6 +533,7 @@ export class TaskStore {
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
       requireTaskOwner(task, actor, 'pt_task_dispatch')
+      if (task.flags.requires_human) throw new Error('返工轮次已达上限，必须由人工决定；不能自动派发')
       if (![STATUS.READY, STATUS.EXECUTING, STATUS.WAITING, STATUS.REWORK].includes(task.status)) {
         throw new Error(`任务状态 ${task.status} 不能派发子任务`)
       }
@@ -442,11 +547,15 @@ export class TaskStore {
         }
       }
       let reworkOf = null
+      let reworkContext = null
       if (task.status === STATUS.REWORK) {
-        if (subtask.status !== STATUS.COMPLETED) throw new Error('返工只能重新派发已完成的子任务')
+        if (![STATUS.COMPLETED, STATUS.FAILED].includes(subtask.status)) {
+          throw new Error('返工只能重新派发已完成或返工失败的子任务')
+        }
         const previous = [...subtask.assignments].reverse().find((assignment) => assignment.status === 'SUBMITTED')
         if (!previous) throw new Error('找不到可返工的结果')
         reworkOf = previous.assignment_id
+        reworkContext = buildReworkContext(task)
       } else if (![STATUS.READY, STATUS.WAITING, STATUS.FAILED].includes(subtask.status)) {
         throw new Error(`子任务状态 ${subtask.status} 不能派发`)
       }
@@ -454,6 +563,10 @@ export class TaskStore {
       const outputDir = path.join(task.workspace, 'assignments', assignmentId)
       await mkdir(outputDir, { recursive: true })
       const attempt = subtask.assignments.length + 1
+      const taskCriterionIds = new Set(task.acceptance_criteria.map((item) => item.id).filter(Boolean))
+      const assignmentCriteria = reworkContext
+        ? [...task.acceptance_criteria, ...subtask.acceptance_criteria.filter((item) => !item.id || !taskCriterionIds.has(item.id))]
+        : subtask.acceptance_criteria
       const assignment = {
         protocol_version: '1.0',
         assignment_id: assignmentId,
@@ -466,11 +579,12 @@ export class TaskStore {
         required_capabilities: subtask.required_capabilities,
         input_refs: subtask.input_refs,
         expected_output: subtask.expected_output,
-        acceptance_criteria: subtask.acceptance_criteria,
+        acceptance_criteria: assignmentCriteria,
         constraints: task.constraints,
         dependencies: subtask.dependencies,
         attempt,
         rework_of: reworkOf,
+        rework_context: reworkContext,
         status: 'DISPATCHED',
         session_id: null,
         parent_session_id: actor.sessionId,
@@ -491,14 +605,28 @@ export class TaskStore {
         target_preset: assignment.target_preset,
         attempt,
         rework_of: reworkOf,
+        rework_round: task.status === STATUS.REWORK ? task.rework_round : 0,
       })
-      const prompt = [
+      const promptLines = [
         `你是${ROLE_LABELS[subtask.primary_role]}。本任务 ID：${task.task_id}，委派 ID：${assignment.assignment_id}，子任务：${subtask.subtask_id}。`,
         `先调用 pt_assignment_get(task_id="${task.task_id}", assignment_id="${assignment.assignment_id}")，再调用 pt_assignment_accept 接受委派。`,
-        `工作区：${task.workspace}。输出目录：${outputDir}。只使用你的岗位工具，不修改工作区之外的文件。`,
-        '完成后调用 pt_assignment_submit，提交 status、summary、产物路径、自检和未解决问题；结果以任务服务记录为准。遇到阻塞调用 pt_assignment_block 或 pt_assignment_ask。',
-        '最后用一条简短消息向岗位统筹汇报；不得声称未实际完成的工作。',
-      ].join('\n')
+        `工作区：${task.workspace}。输出目录：${outputDir}。交付目录：${task.delivery_dir}。只使用你的岗位工具，不修改工作区之外的文件。`,
+      ]
+      if (task.deliverables.length > 0) promptLines.push(`任务交付物清单：${task.deliverables.join('；')}。如需形成最终交付，请按任务要求写入交付目录并在结果中登记。`)
+      if (reworkContext) {
+        const failedChecks = reworkContext.failed_checks.map((item) => `${item.name}: ${item.evidence}`).join('；')
+        const failedCriteria = reworkContext.verifier_failed.map((item) => `${item.criterion_id}: ${item.result}${item.note ? `（${item.note}）` : ''}`).join('；')
+        promptLines.push(`这是第 ${reworkContext.rework_round} 轮返工；上一轮质量审核结论：${reworkContext.quality_verdict ?? 'FAIL'}。`)
+        if (reworkContext.quality_summary) promptLines.push(`上一轮质量摘要：${reworkContext.quality_summary}`)
+        if (failedChecks) promptLines.push(`上一轮失败的质量检查：${failedChecks}`)
+        if (failedCriteria) promptLines.push(`独立 Verifier 未通过项：${failedCriteria}`)
+        if (reworkContext.residual_issues.length) promptLines.push(`上一轮遗留问题：${reworkContext.residual_issues.join('；')}`)
+        promptLines.push(`任务级验收标准：${reworkContext.task_acceptance_criteria.map((item) => `${item.id}: ${item.text}`).join('；')}。`)
+        promptLines.push('本次是返工：针对上述失败项修正，重新提交结果；不得重复原失败版本。')
+      }
+      promptLines.push('完成后调用 pt_assignment_submit，提交 status、summary、产物路径、自检和未解决问题；结果以任务服务记录为准。遇到阻塞调用 pt_assignment_block 或 pt_assignment_ask。')
+      promptLines.push('最后用一条简短消息向岗位统筹汇报；不得声称未实际完成的工作。')
+      const prompt = promptLines.join('\n')
       return {
         task_id: task.task_id,
         subtask_id: subtask.subtask_id,
@@ -509,6 +637,8 @@ export class TaskStore {
         output_dir: outputDir,
         attempt,
         rework_of: reworkOf,
+        rework_round: task.status === STATUS.REWORK ? task.rework_round : 0,
+        rework_context: reworkContext,
         suggested_prompt: prompt,
       }
     })
@@ -537,6 +667,7 @@ export class TaskStore {
         subtask_status: subtask?.status ?? null,
         workspace: task.workspace,
         delivery_dir: task.delivery_dir,
+        task_deliverables: clone(task.deliverables),
       })
     })
   }
@@ -584,6 +715,38 @@ export class TaskStore {
         target_preset: assignment.target_preset,
       })
       return clone({ task_id: task.task_id, assignment_id: assignment.assignment_id, child_session_id: assignment.child_session_id, target_preset: assignment.target_preset })
+    })
+  }
+
+  async failDispatchStart(input, actor) {
+    requireRole(actor, 'orchestrator', 'pt_task_dispatch_start')
+    return this.withLock(async () => {
+      const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_dispatch_start')
+      const assignment = this._latestAssignment(task, input.assignment_id, undefined, input.task_id)
+      if (assignment.status !== 'DISPATCHED') throw new Error(`委派状态 ${assignment.status} 不能标记启动失败`)
+      if (assignment.child_session_id !== null) throw new Error('委派已绑定子 Agent 会话，不能标记启动失败')
+      assignment.status = 'FAILED'
+      assignment.start_failure = { at: nowIso(), message: String(input.error ?? '').slice(0, 1000) }
+      const subtask = task.subtasks.find((item) => item.subtask_id === assignment.subtask_id)
+      if (subtask) {
+        subtask.status = STATUS.FAILED
+        subtask.updated_at = nowIso()
+      }
+      task.revision += 1
+      await this._writeTask(task)
+      await this._appendEvent(task.task_id, 'assignment.start_failed', actor, {
+        assignment_id: assignment.assignment_id,
+        subtask_id: assignment.subtask_id,
+        error: assignment.start_failure.message,
+      })
+      return clone({
+        task_id: task.task_id,
+        assignment_id: assignment.assignment_id,
+        assignment_status: assignment.status,
+        task_status: task.status,
+        subtask_status: subtask?.status ?? null,
+      })
     })
   }
 
@@ -734,7 +897,11 @@ export class TaskStore {
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
       requireTaskOwner(task, actor, 'pt_task_submit_verification')
+      if (task.flags.requires_human) throw new Error('返工轮次已达上限，必须由人工决定；不能自动提交验证')
       if (![STATUS.EXECUTING, STATUS.REWORK].includes(task.status)) throw new Error(`任务状态 ${task.status} 不能提交验证`)
+      if (task.status === STATUS.REWORK && !hasNewReworkResult(task)) {
+        throw new Error('质量审核 FAIL 后必须至少完成一次返工并提交新结果，才能再次提交验证')
+      }
       const incomplete = task.subtasks.filter((subtask) => subtask.status !== STATUS.COMPLETED || findActiveAssignment(subtask))
       if (incomplete.length > 0) throw new Error(`仍有未完成子任务：${incomplete.map((item) => item.subtask_id).join(', ')}`)
       if (task.acceptance_criteria.length === 0) throw new Error('任务缺少验收标准')
@@ -754,6 +921,10 @@ export class TaskStore {
         reviewer_session_id: null,
         review_handoff_status: 'OPEN',
         review_handoff_issued_at: nowIso(),
+        previous_task_status: task.status,
+        previous_verification_id: task.current_verification_id,
+        previous_quality_review_id: task.current_quality_review_id,
+        previous_awaiting_user_acceptance: task.flags.awaiting_user_acceptance,
         created_at: nowIso(),
       }
       task.verifications.push(verification)
@@ -804,7 +975,9 @@ export class TaskStore {
       const alreadyBound = verification.reviewer_session_id === input.reviewer_session_id
       verification.reviewer_session_id = input.reviewer_session_id
       verification.review_handoff_status = 'BOUND'
-      if (!alreadyBound) {
+      const reworkCleared = task.rework_required
+      clearReworkRequirement(task)
+      if (!alreadyBound || reworkCleared) {
         task.revision += 1
         await this._writeTask(task)
         await this._appendEvent(task.task_id, 'reviewer.bound', actor, {
@@ -819,6 +992,40 @@ export class TaskStore {
         verification_id: verification.verification_id,
         review_handoff_id: verification.review_handoff_id,
         reviewer_session_id: verification.reviewer_session_id,
+      })
+    })
+  }
+
+  async failReviewerStart(input, actor) {
+    requireRole(actor, 'orchestrator', 'pt_task_submit_verification_start')
+    return this.withLock(async () => {
+      const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_submit_verification_start')
+      const verification = task.verifications.find((item) => item.verification_id === input.verification_id)
+      if (!verification) throw new Error('验证记录不存在')
+      if (verification.verification_id !== task.current_verification_id) throw new Error('只能处理当前验证记录')
+      if (verification.reviewer_session_id !== null) throw new Error('QA reviewer 已绑定，不能标记启动失败')
+      verification.status = 'START_FAILED'
+      verification.review_handoff_status = 'CANCELLED'
+      verification.start_failure = { at: nowIso(), message: String(input.error ?? '').slice(0, 1000) }
+      task.status = verification.previous_task_status ?? STATUS.EXECUTING
+      task.current_verification_id = verification.previous_verification_id ?? null
+      task.current_quality_review_id = verification.previous_quality_review_id ?? null
+      task.flags.awaiting_user_acceptance = verification.previous_awaiting_user_acceptance === true
+      task.revision += 1
+      await this._writeTask(task)
+      await this._appendEvent(task.task_id, 'verification.start_failed', actor, {
+        verification_id: verification.verification_id,
+        review_handoff_id: verification.review_handoff_id,
+        error: verification.start_failure.message,
+        restored_task_status: task.status,
+      })
+      return clone({
+        task_id: task.task_id,
+        verification_id: verification.verification_id,
+        verification_status: verification.status,
+        task_status: task.status,
+        current_verification_id: task.current_verification_id,
       })
     })
   }
@@ -840,7 +1047,9 @@ export class TaskStore {
       const alreadyBound = verification.reviewer_session_id === actor.sessionId
       verification.reviewer_session_id = actor.sessionId
       verification.review_handoff_status = 'BOUND'
-      if (!alreadyBound) {
+      const reworkCleared = task.rework_required
+      clearReworkRequirement(task)
+      if (!alreadyBound || reworkCleared) {
         task.revision += 1
         await this._writeTask(task)
         await this._appendEvent(task.task_id, 'reviewer.bound', actor, {
@@ -970,6 +1179,10 @@ export class TaskStore {
       if (finalVerdict === 'FAIL') {
         task.status = STATUS.REWORK
         task.rework_round += 1
+        task.rework_required = true
+        task.rework_started_at = nowIso()
+        task.rework_source_quality_review_id = review.quality_review_id
+        task.rework_completed_at = null
         if (task.rework_round >= this.maxReworkRounds) task.flags.requires_human = true
       }
       task.revision += 1
@@ -981,6 +1194,8 @@ export class TaskStore {
         task_status: task.status,
         residual_issues: residualIssues,
         review_handoff_id: verification.review_handoff_id,
+        rework_round: task.rework_round,
+        rework_required: task.rework_required,
       })
       return clone({
         task_id: task.task_id,
@@ -1010,6 +1225,10 @@ export class TaskStore {
           task.status = STATUS.REWORK
           task.rework_round += 1
           task.flags.awaiting_user_acceptance = false
+          task.rework_required = true
+          task.rework_started_at = nowIso()
+          task.rework_source_quality_review_id = review.quality_review_id
+          task.rework_completed_at = null
           if (task.rework_round >= this.maxReworkRounds) task.flags.requires_human = true
           task.revision += 1
           await this._writeTask(task)
@@ -1059,6 +1278,38 @@ export class TaskStore {
       await this._writeTask(task)
       await this._appendEvent(task.task_id, 'task.cancelled', actor, { reason: task.cancel_reason })
       return clone({ cancelled: true, task_status: task.status })
+    })
+  }
+
+  async failTask(input, actor, options = {}) {
+    requireRole(actor, 'orchestrator', 'pt_task_fail')
+    return this.withLock(async () => {
+      const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_fail')
+      if (TERMINAL.has(task.status)) throw new Error(`任务已处于终态 ${task.status}`)
+      if (options.userAccepted !== true) {
+        return clone({ failed: false, task_status: task.status, requires_authorization: true })
+      }
+      for (const subtask of task.subtasks) {
+        for (const assignment of subtask.assignments) {
+          if (ACTIVE_ASSIGNMENT.has(assignment.status)) assignment.status = 'FAILED'
+        }
+        if (![STATUS.COMPLETED, STATUS.FAILED, STATUS.CANCELLED].includes(subtask.status)) subtask.status = STATUS.FAILED
+      }
+      const verification = task.verifications.find((item) => item.verification_id === task.current_verification_id)
+      if (verification) {
+        verification.status = 'TASK_FAILED'
+        if (verification.review_handoff_status !== 'USED') verification.review_handoff_status = 'CANCELLED'
+      }
+      task.status = STATUS.FAILED
+      task.failed_at = nowIso()
+      task.failure_reason = input.reason ?? ''
+      task.flags.awaiting_user_acceptance = false
+      task.flags.requires_human = false
+      task.revision += 1
+      await this._writeTask(task)
+      await this._appendEvent(task.task_id, 'task.failed', actor, { reason: task.failure_reason })
+      return clone({ failed: true, task_status: task.status })
     })
   }
 
