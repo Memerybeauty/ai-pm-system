@@ -3,10 +3,17 @@ import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-/** Runtime data root. Never defaults into the design repository. */
+/** Agent-visible workspace root. Never defaults into the design repository. */
 export function runtimeRoot() {
   const base = process.env.PM_RUNTIME_DIR
     || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'pm-runtime')
+  return path.resolve(base)
+}
+
+/** Task state root. It must stay outside the agent workspace so file tools cannot mutate it. */
+export function stateRoot() {
+  const workspace = runtimeRoot()
+  const base = process.env.PM_STATE_DIR || path.join(path.dirname(workspace), `${path.basename(workspace)}-state`)
   return path.resolve(base)
 }
 

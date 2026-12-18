@@ -6,7 +6,7 @@ import {
   ROLE_LABELS,
   ROLE_PRESETS,
 } from './roles.js'
-import { assertSafeId, newId, nowIso, resolveInside, runtimeRoot, sha256File } from './runtime.js'
+import { assertSafeId, newId, nowIso, resolveInside, runtimeRoot, sha256File, stateRoot } from './runtime.js'
 
 export const STATUS = Object.freeze({
   CREATED: 'CREATED',
@@ -96,6 +96,23 @@ function requireRole(actor, roles, action) {
   }
 }
 
+function isTaskMember(task, actor) {
+  if (actor.role === 'orchestrator') return actor.sessionId === task.root_session_id
+  return Array.isArray(actor.ancestors) && actor.ancestors.includes(task.root_session_id)
+}
+
+function requireTaskOwner(task, actor, action) {
+  if (actor.role !== 'orchestrator' || actor.sessionId !== task.root_session_id) {
+    throw new Error(`权限拒绝：当前会话不能执行任务 ${task.task_id} 的 ${action}`)
+  }
+}
+
+function requireTaskMember(task, actor, action) {
+  if (!isTaskMember(task, actor)) {
+    throw new Error(`权限拒绝：当前会话不属于任务 ${task.task_id}，不能执行 ${action}`)
+  }
+}
+
 async function readJsonFile(file, fallback) {
   try {
     return JSON.parse(await readFile(file, 'utf8'))
@@ -165,9 +182,14 @@ function requiredRoleCapabilities(ids, role) {
   }
 }
 
+/** Business state authority. DSH session state is execution evidence and is never synced into task.status. */
 export class TaskStore {
-  constructor({ root = runtimeRoot(), maxReworkRounds } = {}) {
+  constructor({ root = stateRoot(), workspaceRoot = runtimeRoot(), maxReworkRounds } = {}) {
     this.root = path.resolve(root)
+    this.workspaceRoot = path.resolve(workspaceRoot)
+    if (this.root === this.workspaceRoot || this.root.startsWith(this.workspaceRoot + path.sep)) {
+      throw new Error('任务状态目录不能位于 Agent 工作区内；请使用独立的 PM_STATE_DIR')
+    }
     this.tasksDir = path.join(this.root, 'tasks')
     this.eventsPath = path.join(this.root, 'events.ndjson')
     const configured = Number(process.env.PM_MAX_REWORK_ROUNDS)
@@ -263,6 +285,9 @@ export class TaskStore {
 
   async createTask(input, actor) {
     requireRole(actor, 'orchestrator', 'pt_task_create')
+    if (actor.delegationDepth > 0) {
+      throw new Error('权限拒绝：子 Agent 会话不能创建主任务；主任务只能由顶层岗位统筹会话创建')
+    }
     return this.withLock(async () => {
       if (typeof input.title !== 'string' || input.title.trim() === '') throw new Error('title 不能为空')
       if (typeof input.goal !== 'string' || input.goal.trim() === '') throw new Error('goal 不能为空')
@@ -271,8 +296,8 @@ export class TaskStore {
         throw new Error(`该岗位统筹会话已绑定任务 ${existing.task_id}；一个会话只承载一个主任务，请新开会话`)
       }
       const taskId = newId('T')
-      const workspace = path.join(this.tasksDir, taskId, 'work')
-      const deliveryDir = path.join(this.tasksDir, taskId, 'delivery')
+      const workspace = path.join(this.workspaceRoot, 'tasks', taskId, 'work')
+      const deliveryDir = path.join(this.workspaceRoot, 'tasks', taskId, 'delivery')
       await mkdir(workspace, { recursive: true })
       await mkdir(deliveryDir, { recursive: true })
       const required = input.required_capabilities === undefined ? [] : strings(input.required_capabilities)
@@ -319,6 +344,7 @@ export class TaskStore {
     requireRole(actor, 'orchestrator', 'pt_task_analyze')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_analyze')
       if (task.status !== STATUS.CREATED) throw new Error(`任务状态 ${task.status} 不能进入分析`)
       const capabilities = input.required_capabilities === undefined ? [] : strings(input.required_capabilities)
       if (capabilities.length > 0) validateCapabilityIds(capabilities)
@@ -343,6 +369,7 @@ export class TaskStore {
     requireRole(actor, 'orchestrator', 'pt_task_plan')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_plan')
       if (![STATUS.ANALYZING, STATUS.PLANNING].includes(task.status)) {
         throw new Error(`任务状态 ${task.status} 不能制定计划`)
       }
@@ -399,6 +426,7 @@ export class TaskStore {
     requireRole(actor, 'orchestrator', 'pt_task_dispatch')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_dispatch')
       if (![STATUS.READY, STATUS.EXECUTING, STATUS.WAITING, STATUS.REWORK].includes(task.status)) {
         throw new Error(`任务状态 ${task.status} 不能派发子任务`)
       }
@@ -484,6 +512,7 @@ export class TaskStore {
   async getAssignment(input, actor) {
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskMember(task, actor, 'pt_assignment_get')
       const assignment = this._latestAssignment(task, input.assignment_id, input.subtask_id, input.task_id)
       const subtask = task.subtasks.find((item) => item.subtask_id === assignment.subtask_id) ?? null
       requireRole(actor, assignment.to_role, 'pt_assignment_get')
@@ -529,6 +558,7 @@ export class TaskStore {
   async acceptAssignment(input, actor) {
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskMember(task, actor, 'pt_assignment_accept')
       const assignment = this._latestAssignment(task, input.assignment_id, undefined, input.task_id)
       requireRole(actor, assignment.to_role, 'pt_assignment_accept')
       const subtask = task.subtasks.find((item) => item.subtask_id === assignment.subtask_id)
@@ -561,6 +591,7 @@ export class TaskStore {
     if (!['done', 'blocked', 'failed'].includes(status)) throw new Error(`未知结果状态: ${status}`)
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskMember(task, actor, 'pt_assignment_submit')
       const assignment = this._latestAssignment(task, input.assignment_id, undefined, input.task_id)
       requireRole(actor, assignment.to_role, 'pt_assignment_submit')
       if (assignment.session_id !== actor.sessionId) throw new Error('只有接受该委派的会话可以提交结果')
@@ -619,6 +650,7 @@ export class TaskStore {
   async blockAssignment(input, actor) {
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskMember(task, actor, 'pt_assignment_block')
       const assignment = this._latestAssignment(task, input.assignment_id, undefined, input.task_id)
       requireRole(actor, assignment.to_role, 'pt_assignment_block')
       if (assignment.session_id !== actor.sessionId) throw new Error('只有接受该委派的会话可以报告阻塞')
@@ -645,6 +677,7 @@ export class TaskStore {
     requireRole(actor, 'orchestrator', 'pt_task_submit_verification')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_submit_verification')
       if (![STATUS.EXECUTING, STATUS.REWORK].includes(task.status)) throw new Error(`任务状态 ${task.status} 不能提交验证`)
       const incomplete = task.subtasks.filter((subtask) => subtask.status !== STATUS.COMPLETED || findActiveAssignment(subtask))
       if (incomplete.length > 0) throw new Error(`仍有未完成子任务：${incomplete.map((item) => item.subtask_id).join(', ')}`)
@@ -693,6 +726,7 @@ export class TaskStore {
     requireRole(actor, 'verifier', 'pt_verification_submit')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskMember(task, actor, 'pt_verification_submit')
       if (task.status !== STATUS.VERIFYING) throw new Error(`任务状态 ${task.status} 不能提交验证结果`)
       const verification = task.verifications.find((item) => item.verification_id === input.verification_id)
       if (!verification) throw new Error(`验证记录不存在：${input.verification_id}`)
@@ -744,6 +778,7 @@ export class TaskStore {
     requireRole(actor, 'project-quality', 'pt_quality_review_submit')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskMember(task, actor, 'pt_quality_review_submit')
       if (task.status !== STATUS.VERIFYING) throw new Error(`任务状态 ${task.status} 不能提交质量审核`)
       const verification = task.verifications.find((item) => item.verification_id === (input.verification_id ?? task.current_verification_id))
       if (!verification) throw new Error('当前任务没有验证记录')
@@ -808,6 +843,7 @@ export class TaskStore {
     requireRole(actor, 'orchestrator', 'pt_task_complete')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_complete')
       if (task.status !== STATUS.VERIFYING) throw new Error(`任务状态 ${task.status} 不能完成`)
       const review = task.quality_reviews.find((item) => item.quality_review_id === task.current_quality_review_id)
       if (!review) throw new Error('尚未提交质量审核记录')
@@ -850,6 +886,7 @@ export class TaskStore {
     requireRole(actor, 'orchestrator', 'pt_task_cancel')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_task_cancel')
       if (TERMINAL.has(task.status)) throw new Error(`任务已处于终态 ${task.status}`)
       if (options.userAccepted !== true) {
         return clone({ cancelled: false, task_status: task.status, requires_authorization: true })
@@ -874,6 +911,7 @@ export class TaskStore {
     requireRole(actor, 'orchestrator', 'pt_approval_request')
     return this.withLock(async () => {
       const task = await this._readTask(input.task_id)
+      requireTaskOwner(task, actor, 'pt_approval_request')
       if (TERMINAL.has(task.status)) throw new Error(`任务已处于终态 ${task.status}`)
       const record = {
         approval_id: newId('AP'),
@@ -894,12 +932,15 @@ export class TaskStore {
 
   async getTask(taskId, actor) {
     requireRole(actor, ['orchestrator', 'project-quality', 'verifier'], 'pt_task_get')
-    return clone(await this._readTask(taskId))
+    const task = await this._readTask(taskId)
+    requireTaskMember(task, actor, 'pt_task_get')
+    return clone(task)
   }
 
   async listTasks(actor, filters = {}) {
     requireRole(actor, ['orchestrator', 'project-quality'], 'pt_task_list')
     const tasks = (await this._allTasks())
+      .filter((task) => isTaskMember(task, actor))
       .filter((task) => filters.status === undefined || task.status === filters.status)
       .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
     return tasks.map((task) => ({
@@ -919,6 +960,7 @@ export class TaskStore {
   async traceTask(taskId, actor) {
     requireRole(actor, ['orchestrator', 'project-quality', 'verifier'], 'pt_task_trace')
     const task = await this._readTask(taskId)
+    requireTaskMember(task, actor, 'pt_task_trace')
     const events = await this._eventLogFor(taskId)
     return { task, events }
   }
@@ -949,13 +991,16 @@ export class TaskStore {
 
 let sharedStore = null
 let sharedStoreRoot = null
+let sharedStoreWorkspace = null
 
-/** Shared task store for one process/runtime root. */
+/** Shared task store: state lives outside the agent workspace. */
 export async function getTaskStore() {
-  const root = runtimeRoot()
-  if (sharedStore === null || sharedStoreRoot !== root) {
-    sharedStore = new TaskStore({ root })
+  const root = stateRoot()
+  const workspaceRoot = runtimeRoot()
+  if (sharedStore === null || sharedStoreRoot !== root || sharedStoreWorkspace !== workspaceRoot) {
+    sharedStore = new TaskStore({ root, workspaceRoot })
     sharedStoreRoot = root
+    sharedStoreWorkspace = workspaceRoot
   }
   await sharedStore.init()
   return sharedStore

@@ -1,4 +1,7 @@
+import { setSessionRegistry } from '../helper.js'
 import { PRESET_ROLES, ROLE_LABELS, ROLE_TOOL_ALLOW } from '../roles.js'
+import { stateRoot } from '../runtime.js'
+import { createStatePathGuard } from '../state-access.js'
 import { getTaskStore } from '../store.js'
 
 export const name = 'pm-task-service'
@@ -13,6 +16,8 @@ export const inject = ['tools']
  */
 export async function apply(ctx) {
   await getTaskStore()
+  setSessionRegistry(() => ctx.get?.('sessions') ?? ctx.sessions)
+  ctx.tools.guard(createStatePathGuard(stateRoot()))
   ctx.tools.guard((exec) => {
     const preset = exec.agent?.session?.header?.agentPreset
     const role = PRESET_ROLES[preset]

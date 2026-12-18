@@ -9,10 +9,11 @@ import * as roleTools from '../lib/plugins/tools-role.js'
 import * as qualityTools from '../lib/plugins/tools-quality.js'
 import * as verifierTools from '../lib/plugins/tools-verifier.js'
 import * as taskService from '../lib/plugins/task-service.js'
+import { actorOf } from '../lib/helper.js'
 
-function fakeContext() {
+function fakeContext(services = {}) {
   const tools = []
-  let guard = null
+  const guards = []
   return {
     ctx: {
       tools: {
@@ -21,14 +22,15 @@ function fakeContext() {
           return () => {}
         },
         guard(fn) {
-          guard = fn
+          guards.push(fn)
           return () => {}
         },
       },
-      get() { return undefined },
+      get(name) { return services[name] },
     },
     tools,
-    guard: () => guard,
+    guards: () => guards,
+    guard: () => guards.at(-1),
   }
 }
 
@@ -59,19 +61,39 @@ test('工具注册名称与岗位面一致', async () => {
 })
 
 test('宿主守卫按岗位 preset 拒绝越权工具', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pm-runtime-guard-'))
+  const base = await mkdtemp(path.join(os.tmpdir(), 'pm-runtime-guard-'))
+  const workspace = path.join(base, 'workspace')
+  const state = path.join(base, 'state')
   const previous = process.env.PM_RUNTIME_DIR
-  process.env.PM_RUNTIME_DIR = root
+  const previousState = process.env.PM_STATE_DIR
+  process.env.PM_RUNTIME_DIR = workspace
+  process.env.PM_STATE_DIR = state
   t.after(async () => {
     if (previous === undefined) delete process.env.PM_RUNTIME_DIR
     else process.env.PM_RUNTIME_DIR = previous
-    await rm(root, { recursive: true, force: true })
+    if (previousState === undefined) delete process.env.PM_STATE_DIR
+    else process.env.PM_STATE_DIR = previousState
+    await rm(base, { recursive: true, force: true })
   })
 
-  const fake = fakeContext()
+  const sessions = new Map([
+    ['s-root', { id: 's-root', header: { agentPreset: 'pm-orchestrator' } }],
+    ['s-child', { id: 's-child', header: { agentPreset: 'pm-quality', parentSession: 's-root' } }],
+  ])
+  const fake = fakeContext({ sessions: { get: (id) => sessions.get(id) } })
   await taskService.apply(fake.ctx)
   const guard = fake.guard()
   assert.equal(typeof guard, 'function')
+  const guards = fake.guards()
+  assert.equal(guards.length, 2)
+  const pathGuard = guards[0]
+  const stateExec = (preset) => ({
+    name: 'read',
+    arguments: { file_path: path.join(state, 'tasks', 'T-1.json') },
+    agent: { session: { header: { agentPreset: preset, cwd: workspace } } },
+  })
+  assert.match(pathGuard(stateExec('pm-orchestrator')), /权限拒绝/)
+  assert.match(pathGuard(stateExec('standard')), /权限拒绝/)
 
   const exec = (preset, name) => ({ name, agent: { session: { header: { agentPreset: preset } } } })
   assert.match(guard(exec('pm-orchestrator', 'plugin_manager')), /权限拒绝/)
@@ -81,4 +103,7 @@ test('宿主守卫按岗位 preset 拒绝越权工具', async (t) => {
   assert.equal(guard(exec('pm-product-manager', 'web_search')), undefined)
   assert.match(guard(exec('pm-verifier', 'write')), /权限拒绝/)
   assert.equal(guard(exec('standard', 'plugin_manager')), undefined)
+
+  const childActor = actorOf({ agent: { session: { id: 's-child', header: { agentPreset: 'pm-quality', parentSession: 's-root' } } } })
+  assert.deepEqual(childActor.ancestors, ['s-root'])
 })

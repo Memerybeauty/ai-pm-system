@@ -7,6 +7,7 @@ import * as orchestratorTools from '../lib/plugins/tools-orchestrator.js'
 import * as roleTools from '../lib/plugins/tools-role.js'
 import * as qualityTools from '../lib/plugins/tools-quality.js'
 import * as verifierTools from '../lib/plugins/tools-verifier.js'
+import { setSessionRegistry } from '../lib/helper.js'
 
 function fakeContext() {
   const tools = new Map()
@@ -25,11 +26,18 @@ function fakeContext() {
   }
 }
 
-function fakeExec(sessionId, preset) {
-  return {
-    agent: { session: { id: sessionId, header: { agentPreset: preset } } },
-    callId: 'test-call',
+const sessions = new Map()
+
+function fakeExec(sessionId, preset, parentSession) {
+  const session = {
+    id: sessionId,
+    header: {
+      agentPreset: preset,
+      ...(parentSession === undefined ? {} : { parentSession }),
+    },
   }
+  sessions.set(sessionId, session)
+  return { agent: { session }, callId: 'test-call' }
 }
 
 async function loadTools(plugin, config) {
@@ -39,13 +47,22 @@ async function loadTools(plugin, config) {
 }
 
 test('通过工具层走通完整任务协议', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pm-runtime-tools-flow-'))
-  const previous = process.env.PM_RUNTIME_DIR
-  process.env.PM_RUNTIME_DIR = root
+  const base = await mkdtemp(path.join(os.tmpdir(), 'pm-runtime-tools-flow-'))
+  const workspace = path.join(base, 'workspace')
+  const state = path.join(base, 'state')
+  const previousWorkspace = process.env.PM_RUNTIME_DIR
+  const previousState = process.env.PM_STATE_DIR
+  process.env.PM_RUNTIME_DIR = workspace
+  process.env.PM_STATE_DIR = state
+  setSessionRegistry({ get: (id) => sessions.get(id) })
   t.after(async () => {
-    if (previous === undefined) delete process.env.PM_RUNTIME_DIR
-    else process.env.PM_RUNTIME_DIR = previous
-    await rm(root, { recursive: true, force: true })
+    if (previousWorkspace === undefined) delete process.env.PM_RUNTIME_DIR
+    else process.env.PM_RUNTIME_DIR = previousWorkspace
+    if (previousState === undefined) delete process.env.PM_STATE_DIR
+    else process.env.PM_STATE_DIR = previousState
+    setSessionRegistry(undefined)
+    sessions.clear()
+    await rm(base, { recursive: true, force: true })
   })
 
   const orchestrator = await loadTools(orchestratorTools)
@@ -73,7 +90,7 @@ test('通过工具层走通完整任务协议', async (t) => {
   }, orchExec)
   const dispatched = await orchestrator.get('pt_task_dispatch').execute({ task_id: taskId, subtask_id: 'S-01' }, orchExec)
 
-  const pmExec = fakeExec('s-pm-tools', 'pm-product-manager')
+  const pmExec = fakeExec('s-pm-tools', 'pm-product-manager', orchExec.agent.session.id)
   await role.get('pt_assignment_get').execute({ task_id: taskId, assignment_id: dispatched.assignment_id }, pmExec)
   await role.get('pt_assignment_accept').execute({ task_id: taskId, assignment_id: dispatched.assignment_id }, pmExec)
   await mkdir(dispatched.output_dir, { recursive: true })
@@ -89,17 +106,18 @@ test('通过工具层走通完整任务协议', async (t) => {
   }, pmExec)
 
   const submitted = await orchestrator.get('pt_task_submit_verification').execute({ task_id: taskId }, orchExec)
+  const qaExec = fakeExec('s-qa-tools', 'pm-quality', orchExec.agent.session.id)
   await verifier.get('pt_verification_submit').execute({
     task_id: taskId,
     verification_id: submitted.verification_id,
     criteria_results: [{ criterion_id: 'AC-1', result: 'pass', evidence_refs: ['ev-1'] }],
-  }, fakeExec('s-ver-tools', 'pm-verifier'))
+  }, fakeExec('s-ver-tools', 'pm-verifier', qaExec.agent.session.id))
   const review = await quality.get('pt_quality_review_submit').execute({
     task_id: taskId,
     verification_id: submitted.verification_id,
     checks: [{ name: '完整性', result: 'pass' }],
     residual_issues: [],
-  }, fakeExec('s-qa-tools', 'pm-quality'))
+  }, qaExec)
   assert.equal(review.final_verdict, 'PASS')
   const completed = await orchestrator.get('pt_task_complete').execute({ task_id: taskId }, orchExec)
   assert.equal(completed.completed, true)

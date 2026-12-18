@@ -77,8 +77,8 @@
 
 - 实现位置：[packages/pm-runtime](packages/pm-runtime/README.md)。
 - 安装位置：独立 `pm-system` profile；默认 preset 为 `pm-orchestrator`；模型沿用本机 DeepSeek 账号。
-- 当前能力：任务服务、六岗位 + Verifier preset、任务/委派/质量/审批协议、角色工具守卫、任务事件与追踪。
-- 当前验证：运行包 7 项单元测试通过；临时 profile 中 7 个 preset 均成功挂载；最小真实模型验证通过（`pm-orchestrator` 调用 `pt_capability_list` 返回 53 项能力，未创建任务）；完整主任务端到端、子 Agent 委派和审批实测尚未完成。详见[验证记录](docs/04-技术系统/evidence/阶段四-最小真实模型验证-2026-12-17.md)。
+- 当前能力：任务服务、六岗位 + Verifier preset、任务/委派/质量/审批协议、角色工具守卫、任务事件与追踪；P0-A 已实现任务状态根外置、任务归属/会话血缘校验和状态路径 Host 守卫。
+- 当前验证：运行包 9 项测试通过（含 P0-A 状态隔离/归属/路径守卫）；临时 profile 中 7 个 preset 均成功挂载；最小真实模型验证通过（`pm-orchestrator` 调用 `pt_capability_list` 返回 53 项能力，未创建任务）；完整主任务端到端、子 Agent 委派和审批实测尚未完成。详见[最小真实模型验证](docs/04-技术系统/evidence/阶段四-最小真实模型验证-2026-12-17.md)与[P0-A 验证](docs/04-技术系统/evidence/阶段四-P0-A-任务安全与状态控制-2026-12-18.md)。
 
 ## 使用约定
 

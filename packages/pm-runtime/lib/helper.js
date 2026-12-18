@@ -2,6 +2,35 @@ import { PRESET_ROLES, ROLE_LABELS } from './roles.js'
 
 export const OBJECT_OUTPUT = { type: 'object', additionalProperties: true }
 
+let sessionRegistrySource
+
+/** Host plugin supplies the live session registry for subagent ancestry. */
+export function setSessionRegistry(source) {
+  sessionRegistrySource = source
+}
+
+function sessionRegistry() {
+  try {
+    const source = sessionRegistrySource
+    return typeof source === 'function' ? source() : source
+  } catch {
+    return undefined
+  }
+}
+
+function ancestorSessionIds(session) {
+  const ancestors = []
+  const seen = new Set([String(session.id)])
+  let parentId = session?.header?.parentSession
+  while (typeof parentId === 'string' && parentId.length > 0 && !seen.has(parentId) && ancestors.length < 64) {
+    ancestors.push(parentId)
+    seen.add(parentId)
+    const parent = sessionRegistry()?.get?.(parentId)
+    parentId = parent?.header?.parentSession
+  }
+  return ancestors
+}
+
 export function renderJson(_args, value) {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 }
@@ -36,7 +65,14 @@ export function actorOf(exec) {
   }
   const sessionId = session?.id === undefined ? undefined : String(session.id)
   if (!sessionId) throw new Error('调用方缺少会话标识')
-  return { role, preset, sessionId, label: ROLE_LABELS[role] }
+  return {
+    role,
+    preset,
+    sessionId,
+    label: ROLE_LABELS[role],
+    ancestors: ancestorSessionIds(session),
+    delegationDepth: Number.isInteger(session.header?.delegationDepth) ? session.header.delegationDepth : 0,
+  }
 }
 
 export function requireCaller(exec, expectedRole) {
