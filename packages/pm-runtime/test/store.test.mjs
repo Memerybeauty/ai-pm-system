@@ -166,6 +166,10 @@ test('Project 契约：project_id 必填、成员授权与跨项目隔离', asyn
     acceptance_criteria: [{ id: 'AC-1', text: '结果可读' }],
   }, ownerA)
   assert.equal(taskA.project_id, projectA.project_id)
+  const operatorSnapshot = await store.operatorSnapshot()
+  assert.ok(operatorSnapshot.projects.some((item) => item.project_id === projectA.project_id))
+  assert.ok(operatorSnapshot.tasks.some((item) => item.task_id === taskA.task_id))
+  assert.equal((await store.operatorTask(taskA.task_id)).task.task_id, taskA.task_id)
 
   await assert.rejects(store.getProject(projectA.project_id, memberB), /权限拒绝/)
   await assert.rejects(store.getTask(taskA.task_id, memberB), /权限拒绝/)
@@ -260,8 +264,9 @@ test('任务完成时生成交付清单并复制最终产物', async (t) => {
     residual_issues: [],
   }, submitted.reviewer)
   assert.equal(review.final_verdict, 'PASS')
-  const done = await store.completeTask({ task_id: taskId }, actor)
+  const done = await store.completeTask({ task_id: taskId }, actor, { source: 'workbench' })
   assert.equal(done.completed, true)
+  assert.equal(done.completion_source, 'workbench')
   assert.ok(done.delivery_id)
 
   const task = await store.getTask(taskId, actor)
@@ -276,6 +281,7 @@ test('任务完成时生成交付清单并复制最终产物', async (t) => {
   assert.equal(manifest.project_id, task.project_id)
   assert.equal(manifest.verification_id, submitted.verification_id)
   assert.equal(manifest.quality_review_id, review.quality_review_id)
+  assert.equal(manifest.completion_source, 'workbench')
   assert.equal(manifest.artifacts[0].delivery_path, task.delivery.artifacts[0].delivery_path)
   const copied = path.join(taskRoot, task.delivery.artifacts[0].delivery_path)
   assert.ok((await stat(copied)).isFile())
@@ -390,9 +396,11 @@ test('任务生命周期、验证、完成与持久化', async (t) => {
   const done = await store.completeTask({ task_id: taskId }, actor)
   assert.equal(done.completed, true)
   assert.equal(done.task_status, STATUS.COMPLETED)
+  assert.equal(done.completion_source, 'orchestrator')
 
   const persisted = await new TaskStore({ root, workspaceRoot: workspace }).getTask(taskId, actor)
   assert.equal(persisted.status, STATUS.COMPLETED)
+  assert.equal(persisted.completion_source, 'orchestrator')
   assert.equal(persisted.subtasks[0].assignments[0].result.artifact_refs[0].path, `assignments/${dispatched.assignment_id}/result.md`)
   assert.match(persisted.subtasks[0].assignments[0].result.artifact_refs[0].sha256, /^[a-f0-9]{64}$/)
 

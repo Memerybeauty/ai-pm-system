@@ -153,6 +153,7 @@ function makeApproval(existing, actor, approval, action) {
     call_id: approval?.callId ?? approval?.call_id ?? null,
     recorded_at: nowIso(),
     recorded_by: actorInfo(actor),
+    source: approval?.source ?? 'agent',
   }
 }
 
@@ -749,6 +750,7 @@ export class TaskStore {
         delivery_id: null,
         delivery: null,
         delivered_at: null,
+        completion_source: null,
         failed_at: null,
         failure_reason: null,
         created_at: nowIso(),
@@ -1577,6 +1579,7 @@ export class TaskStore {
           return clone({ completed: false, task_status: task.status, requires_user_acceptance: true, approval_outcome: options.approvalOutcome ?? null, approval_id: approvalRecord?.approval_id ?? null })
         }
       }
+      task.completion_source = options.source ?? 'orchestrator'
       const delivery = await this._buildDelivery(task, review)
       task.delivery_id = delivery.delivery_id
       task.delivery = delivery
@@ -1601,8 +1604,9 @@ export class TaskStore {
         user_accepted: review.user_accepted === true,
         approval_id: review.approval_id ?? null,
         delivery_id: task.delivery_id ?? null,
+        completion_source: task.completion_source,
       })
-      return clone({ completed: true, task_status: task.status, quality_review_id: review.quality_review_id, approval_id: review.approval_id ?? null, delivery_id: task.delivery_id ?? null })
+      return clone({ completed: true, task_status: task.status, quality_review_id: review.quality_review_id, approval_id: review.approval_id ?? null, delivery_id: task.delivery_id ?? null, completion_source: task.completion_source })
     })
   }
 
@@ -1822,6 +1826,7 @@ export class TaskStore {
       quality_review_id: review.quality_review_id,
       final_verdict: review.final_verdict,
       user_accepted: review.user_accepted === true,
+      completion_source: task.completion_source ?? null,
       acceptance_criteria: clone(task.acceptance_criteria),
       expected_deliverables: clone(task.deliverables),
       verifier_results: clone(verification.verifier_results),
@@ -1843,8 +1848,26 @@ export class TaskStore {
       user_accepted: review.user_accepted === true,
       approval_ids: manifest.approval_ids,
       artifacts: entries,
+      completion_source: task.completion_source ?? null,
       created_at: createdAt,
     }
+  }
+
+  /** Trusted Host-UI operator read; not exposed as an agent tool. */
+  async operatorSnapshot() {
+    await this.init()
+    return clone({
+      generated_at: nowIso(),
+      projects: await this._allProjects(),
+      tasks: await this._allTasks(),
+    })
+  }
+
+  /** Trusted Host-UI operator read for one task; not exposed as an agent tool. */
+  async operatorTask(taskId) {
+    const task = await this._readTask(taskId)
+    const project = task.project_id ? await this._readProject(task.project_id) : null
+    return clone({ task, project: project ?? null })
   }
 
   async auditTask(input, actor) {

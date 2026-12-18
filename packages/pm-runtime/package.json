@@ -11,7 +11,8 @@
     "./tools-role": "./lib/plugins/tools-role.js",
     "./tools-quality": "./lib/plugins/tools-quality.js",
     "./tools-verifier": "./lib/plugins/tools-verifier.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./store": "./lib/store.js"
   },
   "files": [
     "lib/**/*.js",

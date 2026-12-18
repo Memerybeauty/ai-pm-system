@@ -146,6 +146,6 @@ P1 已通过真实 DSH 运行：Project `P-20261218-729fc15c` 下创建任务 `T
 - 岗位业务 Skill 尚未单独落盘；当前岗位协议和职责在 persona 中。后续可把岗位运行说明、模板和质量检查方法迁入 Skill 文件。
 - QA/Verifier 已装配 `workflow` 工具，但未提供固定的 Workflow 脚本；由角色在需要时生成检查脚本。
 - 未接入业务知识库/RAG、本体和工作台；这些属于后续阶段。
-- P1 已覆盖 Project、审批记录、交付 manifest、事件哈希链和权限审计；独立 HTTP 工作台 API/UI 属于 P3。
+- P1 已覆盖 Project、审批记录、交付 manifest、事件哈希链和权限审计；P3 最小工作台已作为独立包 `packages/pm-workbench` 安装到 `desktop` profile，支持项目/任务查看、交付预览、PASS 完成和条件通过接受/拒绝，完整工作台仍待扩展。
 - 已通过真实模型验证主任务委派、QA 审核、FAIL→REWORK→PASS、项目归属、交付和审计查询；真实 DSH 用户审批和项目成员授权需交互式 answerer，由隔离测试覆盖。
 - `load_workspace_dependencies` 的 `source` 指向本机 `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime`；应用迁移后需更新。
