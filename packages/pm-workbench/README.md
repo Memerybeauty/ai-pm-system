@@ -4,14 +4,25 @@
 
 ## 页面能做什么
 
-- 查看 `$DSH_HOME/pm-runtime-state` 中的项目与任务；
-- 按项目筛选任务；
+- 工作台式顶栏、统计卡片、项目导航和任务列表；
+- 按项目筛选任务，并支持搜索标题/目标/项目；
 - 查看任务目标、验收标准、岗位执行、结果、质量审核和独立 Verifier 结果；
-- 查看交付清单、产物哈希，并预览文本/图片产物；
-- 查看审批记录和任务事件审计链；
+- 通过标签页查看概览、执行、质量、交付、审批、审计；
+- 查看交付清单、产物哈希，并用弹窗预览文本/图片产物；
 - 对质量审核 `PASS` 的任务执行“完成并生成交付”；
 - 对 `CONDITIONAL` 任务执行“接受条件通过”或“拒绝并返工”；
+- 操作确认和产物预览使用带 Escape/焦点循环处理的原生 React 弹窗；
 - 所有人工决定带 `workbench` 来源，不冒充 Agent 自主调用。
+
+## 视觉与版式
+
+采用开源 admin dashboard 的信息架构重做：
+
+- [shadcn/ui Dashboard](https://ui.shadcn.com/blocks/dashboard)（MIT）的现代 dashboard 版式：侧边项目导航、统计卡片、任务列表、详情标签页、Dialog 操作；
+- [Tabler](https://tabler.io/)（MIT）的 admin UI 信息密度与分区方式参考；
+- 参考 [shadcn-dashboard-landing-template](https://github.com/shadcnstore/shadcn-dashboard-landing-template)（MIT）的侧边栏/头部/内容区结构。
+
+没有直接引入 Next.js、Tailwind 或 Bootstrap 运行链；页面继续使用 DSH React 模块、`ctx.slots`、`ctx.locale` 和 `--dsw-alias-*` 主题 token，避免与宿主 UI 冲突。
 
 ## 实现形态
 

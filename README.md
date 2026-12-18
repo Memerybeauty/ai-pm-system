@@ -77,7 +77,7 @@
 
 - 实现位置：[packages/pm-runtime](packages/pm-runtime/README.md)；工作台页面：[packages/pm-workbench](packages/pm-workbench/README.md)。
 - 安装位置：任务运行包在独立 `pm-system` profile（默认 preset 为 `pm-orchestrator`，模型沿用本机 DeepSeek 账号）；最小工作台安装在当前 `desktop` profile，读取同一任务状态根。
-- 当前能力：任务服务、六岗位 + Verifier + QA reviewer preset、任务/委派/质量/审批协议、角色工具守卫、任务事件与追踪；P0-A 状态根外置/路径守卫/任务归属；P0-B 服务端 preset 委派/父子会话/QA 双身份/Review Handoff；P0-C 强制返工、轮次上限、失败重试、启动失败回滚与重启恢复；P1 Project 契约、审批记录、交付 manifest、事件哈希链与权限审计；P3 最小工作台（项目/任务查看、交付预览、条件通过接受/拒绝、完成任务、审计）。
+- 当前能力：任务服务、六岗位 + Verifier + QA reviewer preset、任务/委派/质量/审批协议、角色工具守卫、任务事件与追踪；P0-A 状态根外置/路径守卫/任务归属；P0-B 服务端 preset 委派/父子会话/QA 双身份/Review Handoff；P0-C 强制返工、轮次上限、失败重试、启动失败回滚与重启恢复；P1 Project 契约、审批记录、交付 manifest、事件哈希链与权限审计；P3 最小工作台（按开源 dashboard 版式重做：项目/任务查看、搜索、标签页详情、交付弹窗预览、条件通过接受/拒绝、完成任务、审计）。
 - 当前验证：运行包 23 项测试通过；P0-A 状态隔离/归属/路径守卫通过；P0-B 真实 DSH 验证 `pm-orchestrator → pm-product-manager → pm-orchestrator` 及 QA 执行/reviewer/Verifier；P0-C 真实 DSH 验证 QA FAIL → REWORK → 重新执行 → PASS（质量审核 residual=[]）；P1 真实 DSH 验证 Project→Task→QA PASS→Delivery→Audit，跨项目读取被拒并写入权限审计，事件哈希链有效。工作台 Host 逻辑 3 项测试通过，当前 desktop profile 已安装工作台且 sidebar/main slot 已注册；视觉需在桌面中人工确认。正式业务 E4 尚未完成。详见[P0-A 验证](docs/04-技术系统/evidence/阶段四-P0-A-任务安全与状态控制-2026-12-18.md)、[P0-B 验证](docs/04-技术系统/evidence/阶段四-P0-B-岗位委派与交接-2026-12-18.md)、[P0-C 验证](docs/04-技术系统/evidence/阶段四-P0-C-返工与异常恢复-2026-12-18.md)、[P1 验证](docs/04-技术系统/evidence/阶段四-P1-Verifier-审批-审计-交付-2026-12-18.md)与[P3 工作台验证](docs/04-技术系统/evidence/阶段四-P3-最小工作台-2026-12-18.md)。
 
 ## 使用约定
