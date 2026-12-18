@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { STATUS, TaskStore } from '../lib/store.js'
+import { sha256File } from '../lib/runtime.js'
 
 const orchestrator = (sessionId = 's-orchestrator', extra = {}) => ({ role: 'orchestrator', preset: 'pm-orchestrator', sessionId, ...extra })
 const productManager = (sessionId = 's-product-manager', extra = {}) => ({ role: 'product-manager', preset: 'pm-product-manager', sessionId, ...extra })
@@ -24,9 +25,15 @@ async function createStore(t, options = {}) {
   return { root, workspace, store: new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3, ...options }) }
 }
 
+async function createProject(store, actor, name = '测试项目') {
+  return store.createProject({ name, description: 'store test project' }, actor)
+}
+
 async function createPlannedTask(store, sessionId = 's-orchestrator') {
   const actor = orchestrator(sessionId)
+  const project = await createProject(store, actor)
   const task = await store.createTask({
+    project_id: project.project_id,
     title: '需求分析任务',
     goal: '完成需求分析并输出可验收的报告',
     acceptance_criteria: [{ id: 'AC-1', text: '交付物覆盖全部业务目标' }],
@@ -48,7 +55,9 @@ async function createPlannedTask(store, sessionId = 's-orchestrator') {
 
 async function createQaPlannedTask(store, sessionId = 's-orch-qa') {
   const actor = orchestrator(sessionId)
+  const project = await createProject(store, actor)
   const task = await store.createTask({
+    project_id: project.project_id,
     title: '质量过程任务',
     goal: '完成项目质量过程工作并输出可验收结果',
     acceptance_criteria: [{ id: 'AC-1', text: '质量任务交付完整' }],
@@ -130,6 +139,238 @@ async function failVerification(store, taskId, orchestratorActor, reviewerSessio
   return { submitted, reviewer, review }
 }
 
+test('Project 契约：project_id 必填、成员授权与跨项目隔离', async (t) => {
+  const { store } = await createStore(t)
+  const ownerA = orchestrator('s-p1-owner-a')
+  const memberB = orchestrator('s-p1-member-b')
+  const outsiderC = orchestrator('s-p1-outsider-c')
+
+  const projectA = await store.createProject({ name: 'P1 项目 A' }, ownerA)
+  assert.equal(projectA.owner_session_id, ownerA.sessionId)
+  await assert.rejects(
+    store.createTask({ title: '缺项目', goal: 'x', acceptance_criteria: ['x'] }, ownerA),
+    /project_id 必填/,
+  )
+  await assert.rejects(
+    store.createTask({ project_id: 'default-project', title: '默认项目', goal: 'x', acceptance_criteria: ['x'] }, ownerA),
+    /default-project/,
+  )
+  await assert.rejects(
+    store.createProject({ name: '非法默认项目', project_id: 'default-project' }, ownerA),
+    /default-project/,
+  )
+  const taskA = await store.createTask({
+    project_id: projectA.project_id,
+    title: '项目 A 任务',
+    goal: '验证项目契约',
+    acceptance_criteria: [{ id: 'AC-1', text: '结果可读' }],
+  }, ownerA)
+  assert.equal(taskA.project_id, projectA.project_id)
+
+  await assert.rejects(store.getProject(projectA.project_id, memberB), /权限拒绝/)
+  await assert.rejects(store.getTask(taskA.task_id, memberB), /权限拒绝/)
+  await assert.rejects(store.listTasks(memberB, { project_id: projectA.project_id }), /权限拒绝/)
+  assert.equal((await store.listProjects(memberB)).some((item) => item.project_id === projectA.project_id), false)
+
+  const pendingMember = await store.addProjectMember({
+    project_id: projectA.project_id,
+    session_id: memberB.sessionId,
+  }, ownerA)
+  assert.equal(pendingMember.requires_authorization, true)
+  const addedMember = await store.addProjectMember({
+    project_id: projectA.project_id,
+    session_id: memberB.sessionId,
+  }, ownerA, {
+    userAccepted: true,
+    approval: { outcome: 'allowed-once', reason: 'P1 成员授权测试' },
+  })
+  assert.equal(addedMember.added, true)
+  assert.ok(addedMember.approval_id)
+  const projectAfterGrant = await store.getProject(projectA.project_id, ownerA)
+  assert.equal(projectAfterGrant.approvals.length, 1)
+  assert.equal(projectAfterGrant.approvals[0].action, 'pt_project_add_member')
+  assert.equal((await store.getProject(projectA.project_id, memberB)).project_id, projectA.project_id)
+  assert.equal((await store.getTask(taskA.task_id, memberB)).task_id, taskA.task_id)
+  assert.ok((await store.listTasks(memberB, { project_id: projectA.project_id })).some((item) => item.task_id === taskA.task_id))
+  assert.equal((await store.listProjects(memberB)).some((item) => item.project_id === projectA.project_id), true)
+
+  const taskB = await store.createTask({
+    project_id: projectA.project_id,
+    title: '成员 B 的任务',
+    goal: '验证项目成员可创建任务',
+    acceptance_criteria: [{ id: 'AC-1', text: '结果可读' }],
+  }, memberB)
+  assert.equal(taskB.project_id, projectA.project_id)
+  assert.equal((await store.getTask(taskB.task_id, ownerA)).task_id, taskB.task_id)
+  await assert.rejects(store.completeTask({ task_id: taskA.task_id }, memberB), /权限拒绝/)
+
+  const projectC = await store.createProject({ name: 'P1 项目 C' }, outsiderC)
+  const taskC = await store.createTask({
+    project_id: projectC.project_id,
+    title: '项目 C 任务',
+    goal: '跨项目隔离',
+    acceptance_criteria: [{ id: 'AC-1', text: '结果可读' }],
+  }, outsiderC)
+  await assert.rejects(store.getTask(taskC.task_id, ownerA), /权限拒绝/)
+  await assert.rejects(store.getTask(taskA.task_id, outsiderC), /权限拒绝/)
+  await assert.rejects(store.getProject(projectA.project_id, outsiderC), /权限拒绝/)
+
+  const trace = await store.traceTask(taskA.task_id, ownerA)
+  const denied = trace.events.find((event) => event.type === 'permission.denied' && event.actor?.session_id === memberB.sessionId)
+  assert.ok(denied)
+  assert.equal(denied.payload.tool, 'pt_task_get')
+})
+
+test('历史任务迁移到 default-project，且 default-project 不可用于新任务', async (t) => {
+  const { root, workspace, store } = await createStore(t)
+  const actor = orchestrator('s-p1-legacy')
+  const project = await store.createProject({ name: '迁移前项目' }, actor)
+  const task = await store.createTask({
+    project_id: project.project_id,
+    title: '历史任务',
+    goal: '模拟 P1 前任务',
+    acceptance_criteria: [{ id: 'AC-1', text: '历史验收' }],
+  }, actor)
+  const taskFile = path.join(root, 'tasks', `${task.task_id}.json`)
+  const legacy = JSON.parse(await readFile(taskFile, 'utf8'))
+  delete legacy.project_id
+  await writeFile(taskFile, JSON.stringify(legacy, null, 2) + '\n', 'utf8')
+
+  const reopened = new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 })
+  const migrated = await reopened.migrateLegacyProjects()
+  assert.deepEqual(migrated.migrated, [task.task_id])
+  const migratedTask = await reopened.getTask(task.task_id, actor)
+  assert.equal(migratedTask.project_id, 'default-project')
+  assert.equal(migratedTask.legacy_project_migrated, true)
+  await assert.rejects(reopened.getProject('default-project', actor), /历史迁移项目/)
+  assert.equal((await reopened.listProjects(actor)).some((item) => item.project_id === 'default-project'), false)
+  assert.equal((await reopened.verifyEventLog()).valid, true)
+})
+
+test('任务完成时生成交付清单并复制最终产物', async (t) => {
+  const { workspace, store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-p1-delivery')
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-p1-delivery-pm'))
+  const submitted = await passVerification(store, taskId, actor, 's-p1-delivery-qa', 's-p1-delivery-ver')
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [{ name: '完整性', result: 'pass', evidence: 'result.md' }],
+    residual_issues: [],
+  }, submitted.reviewer)
+  assert.equal(review.final_verdict, 'PASS')
+  const done = await store.completeTask({ task_id: taskId }, actor)
+  assert.equal(done.completed, true)
+  assert.ok(done.delivery_id)
+
+  const task = await store.getTask(taskId, actor)
+  assert.equal(task.delivery_id, done.delivery_id)
+  assert.equal(task.delivery.verification_id, submitted.verification_id)
+  assert.equal(task.delivery.quality_review_id, review.quality_review_id)
+  assert.equal(task.delivery.artifacts.length, 1)
+  assert.equal(task.delivery.artifacts[0].sha256.length, 64)
+  const taskRoot = path.dirname(task.workspace)
+  const manifestAbs = path.join(taskRoot, 'delivery', 'manifest.json')
+  const manifest = JSON.parse(await readFile(manifestAbs, 'utf8'))
+  assert.equal(manifest.project_id, task.project_id)
+  assert.equal(manifest.verification_id, submitted.verification_id)
+  assert.equal(manifest.quality_review_id, review.quality_review_id)
+  assert.equal(manifest.artifacts[0].delivery_path, task.delivery.artifacts[0].delivery_path)
+  const copied = path.join(taskRoot, task.delivery.artifacts[0].delivery_path)
+  assert.ok((await stat(copied)).isFile())
+  assert.equal((await readFile(copied, 'utf8')).includes('# 需求分析'), true)
+  assert.equal((await sha256File(manifestAbs)).sha256, task.delivery.manifest_sha256)
+  const trace = await store.traceTask(taskId, actor)
+  assert.ok(trace.events.some((event) => event.type === 'delivery.created'))
+  assert.ok(trace.events.some((event) => event.type === 'task.completed'))
+})
+
+test('任务审计返回项目、审批、交付、会话引用和有效事件哈希链', async (t) => {
+  const { root, workspace, store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-p1-audit')
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-p1-audit-pm'))
+  const submitted = await passVerification(store, taskId, actor, 's-p1-audit-qa', 's-p1-audit-ver')
+  await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, submitted.reviewer)
+  await store.completeTask({ task_id: taskId }, actor)
+  const task = await store.getTask(taskId, actor)
+
+  const audit = await store.auditTask({ task_id: taskId }, actor)
+  assert.equal(audit.task.task_id, taskId)
+  assert.equal(audit.project.project_id, task.project_id)
+  assert.equal(audit.delivery.delivery_id, task.delivery_id)
+  assert.equal(audit.event_chain.valid, true)
+  assert.ok(audit.events.length > 0)
+  assert.ok(audit.events.every((event) => typeof event.hash === 'string' && event.prev_hash !== undefined))
+  assert.ok(audit.session_refs.includes(actor.sessionId))
+  assert.ok(audit.session_refs.includes('s-p1-audit-pm'))
+
+  const projectAudit = await store.auditProject({ project_id: task.project_id }, actor)
+  assert.equal(projectAudit.project.project_id, task.project_id)
+  assert.ok(projectAudit.tasks.some((item) => item.task_id === taskId && item.delivery_id === task.delivery_id))
+  assert.equal(projectAudit.event_chain.valid, true)
+
+  // Tampering with a persisted event must break verification.
+  const lines = (await readFile(store.eventsPath, 'utf8')).split('\n').filter((line) => line.trim() !== '')
+  const events = lines.map((line) => JSON.parse(line))
+  events.at(-1).payload.tampered = true
+  await writeFile(store.eventsPath, events.map((event) => JSON.stringify(event)).join('\n') + '\n', 'utf8')
+  const verified = await reopenedVerify(root, workspace)
+  assert.equal(verified.valid, false)
+})
+
+async function reopenedVerify(root, workspace) {
+  return new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 }).verifyEventLog()
+}
+
+test('Verifier 拒绝旧验证和跨任务提交', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-p1-verifier')
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-p1-verifier-pm'))
+  const first = await failVerification(store, taskId, actor, 's-p1-verifier-qa-1', 's-p1-verifier-ver-1')
+  const rework = await store.dispatchSubtask({ task_id: taskId, subtask_id: 'S-01' }, actor)
+  const reworkPm = child(productManager('s-p1-verifier-pm-2'), actor.sessionId)
+  await store.recordDispatchChild({ task_id: taskId, assignment_id: rework.assignment_id, child_session_id: reworkPm.sessionId }, actor)
+  await store.acceptAssignment({ task_id: taskId, assignment_id: rework.assignment_id }, reworkPm)
+  await mkdir(rework.output_dir, { recursive: true })
+  const resultPath = `assignments/${rework.assignment_id}/result.md`
+  await writeFile(path.join(rework.workspace, resultPath), '修正结果\n', 'utf8')
+  await store.submitResult({ task_id: taskId, assignment_id: rework.assignment_id, status: 'done', summary: '已修正', artifacts: [resultPath] }, reworkPm)
+  const second = await passVerification(store, taskId, actor, 's-p1-verifier-qa-2', 's-p1-verifier-ver-2')
+
+  await assert.rejects(
+    store.submitVerifierResults({
+      task_id: taskId,
+      verification_id: first.submitted.verification_id,
+      criteria_results: [{ criterion_id: 'AC-1', result: 'pass', evidence_refs: ['old'] }],
+    }, verifier('s-p1-verifier-old', second.reviewer.sessionId, actor.sessionId)),
+    /只能提交当前验证记录/,
+  )
+
+  const otherActor = orchestrator('s-p1-verifier-other')
+  const otherProject = await store.createProject({ name: '另一个验证项目' }, otherActor)
+  const otherTask = await store.createTask({
+    project_id: otherProject.project_id,
+    title: '另一个任务',
+    goal: '跨任务拒绝',
+    acceptance_criteria: [{ id: 'AC-1', text: '跨任务' }],
+  }, otherActor)
+  await assert.rejects(
+    store.submitVerifierResults({
+      task_id: otherTask.task_id,
+      verification_id: 'V-other',
+      criteria_results: [{ criterion_id: 'AC-1', result: 'pass', evidence_refs: ['x'] }],
+    }, verifier('s-p1-verifier-cross', second.reviewer.sessionId, actor.sessionId)),
+    /权限拒绝/,
+  )
+})
+
 test('任务生命周期、验证、完成与持久化', async (t) => {
   const { root, workspace, store } = await createStore(t)
   const { actor, taskId } = await createPlannedTask(store)
@@ -176,7 +417,9 @@ test('角色授权与能力归属校验', async (t) => {
   )
 
   // Wrong capability ownership is rejected at planning time.
-  const other = await store.createTask({ title: '错误能力任务', goal: 'x', acceptance_criteria: ['x'] }, orchestrator('s-orch-auth-2'))
+  const otherActor = orchestrator('s-orch-auth-2')
+  const otherProject = await store.createProject({ name: '错误能力项目' }, otherActor)
+  const other = await store.createTask({ project_id: otherProject.project_id, title: '错误能力任务', goal: 'x', acceptance_criteria: ['x'] }, otherActor)
   await store.analyzeTask({ task_id: other.task_id }, orchestrator('s-orch-auth-2'))
   await assert.rejects(
     store.planTask({
@@ -262,6 +505,14 @@ test('验证失败触发返工并可在重新验证后完成', async (t) => {
   }, reworkPm)
 
   const second = await passVerification(store, taskId, actor, 's-qa-rework-2', 's-ver-rework-2')
+  await assert.rejects(
+    store.submitVerifierResults({
+      task_id: taskId,
+      verification_id: first.verification_id,
+      criteria_results: [{ criterion_id: 'AC-1', result: 'pass', evidence_refs: ['ev-old'] }],
+    }, verifier('s-ver-old', second.reviewer.sessionId, actor.sessionId)),
+    /只能提交当前验证记录/,
+  )
   const passReview = await store.submitQualityReview({
     task_id: taskId,
     verification_id: second.verification_id,
@@ -384,9 +635,12 @@ test('达到最大返工轮次后停止自动并可通过人工审批标记失�
   assert.equal(unauthorized.requires_authorization, true)
   const failed = await store.failTask({ task_id: taskId, reason: '返工上限' }, actor, { userAccepted: true })
   assert.equal(failed.failed, true)
+  assert.ok(failed.approval_id)
   task = await store.getTask(taskId, actor)
   assert.equal(task.status, STATUS.FAILED)
   assert.equal(task.failure_reason, '返工上限')
+  assert.equal(task.fail_approval_id, failed.approval_id)
+  assert.equal(task.approvals.at(-1).action, 'pt_task_fail')
 })
 
 test('子 Agent 和 QA reviewer 启动失败可回滚并重试', async (t) => {
@@ -498,14 +752,55 @@ test('条件通过需要接受，取消需要用户授权', async (t) => {
   assert.equal(waiting.requires_user_acceptance, true)
   const accepted = await store.completeTask({ task_id: taskId }, actor, { userAccepted: true })
   assert.equal(accepted.completed, true)
+  assert.ok(accepted.approval_id)
+  const acceptedTask = await store.getTask(taskId, actor)
+  assert.equal(acceptedTask.approvals.length, 1)
+  assert.equal(acceptedTask.approvals[0].action, 'pt_task_complete.conditional')
+  assert.equal(acceptedTask.approvals[0].outcome, 'allowed-once')
+  assert.equal(acceptedTask.conditional_approval_id, accepted.approval_id)
+  assert.equal(acceptedTask.quality_reviews.at(-1).approval_id, accepted.approval_id)
+  assert.ok(acceptedTask.delivery.approval_ids.includes(accepted.approval_id))
 
   const { actor: actor2, taskId: taskId2 } = await createPlannedTask(store, 's-orch-cancel')
   const cancelledWithoutAuth = await store.cancelTask({ task_id: taskId2, reason: '测试' }, actor2)
   assert.equal(cancelledWithoutAuth.cancelled, false)
   const cancelled = await store.cancelTask({ task_id: taskId2, reason: '测试' }, actor2, { userAccepted: true })
   assert.equal(cancelled.cancelled, true)
+  assert.ok(cancelled.approval_id)
+  const cancelledTask = await store.getTask(taskId2, actor2)
+  assert.equal(cancelledTask.cancel_approval_id, cancelled.approval_id)
+  assert.equal(cancelledTask.approvals.at(-1).action, 'pt_task_cancel')
 })
 
+
+test('用户拒绝条件通过时记录审批并退回返工', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-p1-reject')
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-p1-reject-pm'))
+  const submitted = await passVerification(store, taskId, actor, 's-p1-reject-qa', 's-p1-reject-ver')
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [],
+    residual_issues: ['需要用户确认的遗留项'],
+  }, submitted.reviewer)
+  assert.equal(review.final_verdict, 'CONDITIONAL')
+  const rejected = await store.completeTask({ task_id: taskId }, actor, {
+    approvalOutcome: 'rejected',
+    approval: { outcome: 'rejected', reason: 'P1 条件通过拒绝测试' },
+  })
+  assert.equal(rejected.completed, false)
+  assert.equal(rejected.task_status, STATUS.REWORK)
+  assert.ok(rejected.approval_id)
+  const task = await store.getTask(taskId, actor)
+  assert.equal(task.approvals.at(-1).action, 'pt_task_complete.conditional')
+  assert.equal(task.approvals.at(-1).outcome, 'rejected')
+  assert.equal(task.conditional_approval_id, rejected.approval_id)
+  assert.equal(task.quality_reviews.at(-1).approval_id, rejected.approval_id)
+  assert.equal(task.rework_required, true)
+  assert.equal(task.rework_round, 1)
+})
 
 test('任务状态/工作区分离与归属隔离', async (t) => {
   const { root, workspace, store } = await createStore(t)

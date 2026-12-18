@@ -89,6 +89,12 @@ export const ROLE_TOOL_ALLOW = Object.freeze({
     'pt_task_trace',
     'pt_approval_request',
     'pt_capability_list',
+    'pt_project_create',
+    'pt_project_get',
+    'pt_project_list',
+    'pt_project_add_member',
+    'pt_delivery_get',
+    'pt_audit_get',
   ]),
   'product-manager': Object.freeze([
     ...READ_TOOLS,

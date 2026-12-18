@@ -84,13 +84,19 @@ test('通过工具层走通完整任务协议', async (t) => {
   const quality = await loadTools(qualityTools)
   const verifier = await loadTools(verifierTools)
   const orchExec = fakeExec('s-orch-tools', 'pm-orchestrator')
+  const project = await orchestrator.get('pt_project_create').execute({ name: '工具流测试项目' }, orchExec)
+  const projectRead = await orchestrator.get('pt_project_get').execute({ project_id: project.project_id }, orchExec)
+  assert.equal(projectRead.project_id, project.project_id)
+  assert.ok((await orchestrator.get('pt_project_list').execute({}, orchExec)).projects.some((item) => item.project_id === project.project_id))
 
   const created = await orchestrator.get('pt_task_create').execute({
+    project_id: project.project_id,
     title: '需求分析',
     goal: '完成需求分析',
     acceptance_criteria: [{ id: 'AC-1', text: '结果覆盖需求' }],
   }, orchExec)
   const taskId = created.task_id
+  assert.ok((await orchestrator.get('pt_task_list').execute({ project_id: project.project_id }, orchExec)).tasks.some((item) => item.task_id === taskId))
   await orchestrator.get('pt_task_analyze').execute({ task_id: taskId, summary: '分析完成', required_capabilities: ['PM-01'] }, orchExec)
   await orchestrator.get('pt_task_plan').execute({
     task_id: taskId,
@@ -145,6 +151,12 @@ test('通过工具层走通完整任务协议', async (t) => {
   const completed = await orchestrator.get('pt_task_complete').execute({ task_id: taskId }, orchExec)
   assert.equal(completed.completed, true)
   assert.equal(completed.task_status, 'COMPLETED')
+  assert.ok(completed.delivery_id)
+  const delivery = await orchestrator.get('pt_delivery_get').execute({ task_id: taskId }, orchExec)
+  assert.equal(delivery.delivery_id, completed.delivery_id)
+  const audit = await orchestrator.get('pt_audit_get').execute({ task_id: taskId }, orchExec)
+  assert.equal(audit.event_chain.valid, true)
+  assert.equal(audit.delivery.delivery_id, completed.delivery_id)
   const finalTask = await orchestrator.get('pt_task_get').execute({ task_id: taskId }, orchExec)
   assert.equal(finalTask.status, 'COMPLETED')
   assert.equal(finalTask.subtasks[0].assignments[0].result.status, 'done')
@@ -161,7 +173,9 @@ test('通过工具层走通完整任务协议', async (t) => {
 
   // A canceled task interrupts its active child session; the task history is retained.
   const orchExec2 = fakeExec('s-orch-tools-cancel', 'pm-orchestrator')
+  const project2 = await orchestrator.get('pt_project_create').execute({ name: '取消清理项目' }, orchExec2)
   const created2 = await orchestrator.get('pt_task_create').execute({
+    project_id: project2.project_id,
     title: '取消清理测试',
     goal: '验证取消时中断子会话',
     acceptance_criteria: [{ id: 'AC-1', text: '未完成' }],
@@ -181,7 +195,9 @@ test('通过工具层走通完整任务协议', async (t) => {
   const canceled = await orchestrator.get('pt_task_cancel').execute({ task_id: created2.task_id, reason: 'P0-C 取消清理测试' }, orchExec2)
   assert.equal(canceled.cancelled, true)
   assert.equal(canceled.task_status, 'CANCELLED')
+  assert.ok(canceled.approval_id)
   assert.ok(interrupts.some((item) => item.agentId === dispatched2.started_subagent_id))
   const canceledTask = await orchestrator.get('pt_task_get').execute({ task_id: created2.task_id }, orchExec2)
   assert.equal(canceledTask.status, 'CANCELLED')
+  assert.equal(canceledTask.cancel_approval_id, canceled.approval_id)
 })

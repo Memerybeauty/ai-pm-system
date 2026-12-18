@@ -1,4 +1,5 @@
-import { appendFile, mkdir, open, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { appendFile, copyFile, mkdir, open, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { CAPABILITIES } from './capabilities.js'
 import {
@@ -24,6 +25,7 @@ export const STATUS = Object.freeze({
 })
 
 const TERMINAL = new Set([STATUS.COMPLETED, STATUS.FAILED, STATUS.CANCELLED])
+const DEFAULT_PROJECT_ID = 'default-project'
 const ACTIVE_ASSIGNMENT = new Set(['DISPATCHED', 'ACCEPTED', 'BLOCKED'])
 const CAP_BY_ID = new Map(CAPABILITIES.map((capability) => [capability.id, capability]))
 const LOCKS = new Map()
@@ -82,6 +84,78 @@ function normalizeCriteria(input, prefix) {
   })
 }
 
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (value && typeof value === 'object') {
+    const result = {}
+    for (const key of Object.keys(value).sort()) result[key] = canonicalize(value[key])
+    return result
+  }
+  return value
+}
+
+function eventHash(event) {
+  const { hash: _hash, ...body } = event
+  return createHash('sha256').update(JSON.stringify(canonicalize(body))).digest('hex')
+}
+
+function verifyEvents(events) {
+  let previousHash = null
+  let started = false
+  let legacyEvents = 0
+  let hashedEvents = 0
+  let brokenAt = null
+  for (const event of events) {
+    if (!event || typeof event !== 'object') {
+      brokenAt = { seq: null, reason: 'invalid_event' }
+      break
+    }
+    if (typeof event.hash !== 'string') {
+      if (started) {
+        brokenAt = { seq: event.seq ?? null, reason: 'unhashed_event_after_chain_start' }
+        break
+      }
+      legacyEvents += 1
+      continue
+    }
+    const expected = eventHash(event)
+    if (expected !== event.hash) {
+      brokenAt = { seq: event.seq ?? null, reason: 'hash_mismatch' }
+      break
+    }
+    if (started && event.prev_hash !== previousHash) {
+      brokenAt = { seq: event.seq ?? null, reason: 'prev_hash_mismatch' }
+      break
+    }
+    if (!started && event.prev_hash !== null && event.prev_hash !== undefined) {
+      brokenAt = { seq: event.seq ?? null, reason: 'unexpected_chain_head' }
+      break
+    }
+    started = true
+    hashedEvents += 1
+    previousHash = event.hash
+  }
+  return {
+    valid: brokenAt === null,
+    legacy_events: legacyEvents,
+    hashed_events: hashedEvents,
+    head_hash: previousHash,
+    broken_at: brokenAt,
+  }
+}
+
+function makeApproval(existing, actor, approval, action) {
+  return {
+    approval_id: newId('AP'),
+    action,
+    reason: approval?.reason ?? '',
+    outcome: approval?.outcome ?? 'allowed-once',
+    call_id: approval?.callId ?? approval?.call_id ?? null,
+    recorded_at: nowIso(),
+    recorded_by: actorInfo(actor),
+  }
+}
+
 function actorInfo(actor) {
   return {
     role: actor.role,
@@ -111,6 +185,18 @@ function requireTaskOwner(task, actor, action) {
 function requireTaskMember(task, actor, action) {
   if (!isTaskMember(task, actor)) {
     throw new Error(`权限拒绝：当前会话不属于任务 ${task.task_id}，不能执行 ${action}`)
+  }
+}
+
+function isProjectMember(project, actor) {
+  if (!project || project.legacy) return false
+  const ids = [actor.sessionId, ...(Array.isArray(actor.ancestors) ? actor.ancestors : [])]
+  return ids.some((id) => id === project.owner_session_id || (project.members ?? []).includes(id))
+}
+
+function requireProjectAccess(project, actor, action) {
+  if (!isProjectMember(project, actor)) {
+    throw new Error(`权限拒绝：当前会话不属于项目 ${project.project_id}，不能执行 ${action}`)
   }
 }
 
@@ -241,12 +327,14 @@ export class TaskStore {
       throw new Error('任务状态目录不能位于 Agent 工作区内；请使用独立的 PM_STATE_DIR')
     }
     this.tasksDir = path.join(this.root, 'tasks')
+    this.projectsDir = path.join(this.root, 'projects')
     this.eventsPath = path.join(this.root, 'events.ndjson')
     const configured = Number(process.env.PM_MAX_REWORK_ROUNDS)
     this.maxReworkRounds = Number.isInteger(maxReworkRounds)
       ? maxReworkRounds
       : (Number.isInteger(configured) && configured > 0 ? configured : 2)
     this.seq = null
+    this._lastEventHash = null
     this._initPromise = null
   }
 
@@ -257,13 +345,17 @@ export class TaskStore {
 
   async _init() {
     await mkdir(this.tasksDir, { recursive: true })
+    await mkdir(this.projectsDir, { recursive: true })
     try {
       const text = await readFile(this.eventsPath, 'utf8')
       const lines = text.split('\n').filter((line) => line.trim() !== '')
-      this.seq = lines.length === 0 ? 0 : Number(JSON.parse(lines.at(-1)).seq ?? lines.length)
+      const last = lines.length === 0 ? null : JSON.parse(lines.at(-1))
+      this.seq = last === null ? 0 : Number(last.seq ?? lines.length)
+      this._lastEventHash = typeof last?.hash === 'string' ? last.hash : null
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
       this.seq = 0
+      this._lastEventHash = null
     }
   }
 
@@ -289,6 +381,17 @@ export class TaskStore {
     return task
   }
 
+  async _canReadTask(task, actor, projectCache = new Map()) {
+    if (isTaskMember(task, actor)) return true
+    if (!task.project_id) return false
+    let project = projectCache.get(task.project_id)
+    if (project === undefined) {
+      project = await this._readProject(task.project_id)
+      projectCache.set(task.project_id, project ?? null)
+    }
+    return isProjectMember(project, actor)
+  }
+
   async _writeTask(task) {
     task.updated_at = nowIso()
     await writeAtomic(this._taskPath(task.task_id), JSON.stringify(task, null, 2) + '\n')
@@ -304,8 +407,12 @@ export class TaskStore {
       type,
       actor: actor ? actorInfo(actor) : null,
       payload,
+      prev_hash: this._lastEventHash,
+      hash_alg: 'sha256',
       created_at: nowIso(),
     }
+    event.hash = eventHash(event)
+    this._lastEventHash = event.hash
     await appendFile(this.eventsPath, JSON.stringify(event) + '\n', 'utf8')
     return event
   }
@@ -321,6 +428,43 @@ export class TaskStore {
     return tasks
   }
 
+  async verifyEventLog() {
+    await this.init()
+    let text = ''
+    try {
+      text = await readFile(this.eventsPath, 'utf8')
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    const events = text.split('\n').filter((line) => line.trim() !== '').map((line) => {
+      try { return JSON.parse(line) } catch { return null }
+    })
+    return { ...verifyEvents(events), total_events: events.length }
+  }
+
+  async _allEvents() {
+    await this.init()
+    let text = ''
+    try {
+      text = await readFile(this.eventsPath, 'utf8')
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    return text.split('\n').filter((line) => line.trim() !== '').map((line) => {
+      try { return JSON.parse(line) } catch { return null }
+    }).filter(Boolean)
+  }
+
+  async recordPermissionDenied(input, actor) {
+    return this.withLock(async () => {
+      return this._appendEvent(input.task_id ?? null, 'permission.denied', actor, {
+        tool: input.tool ?? '',
+        reason: input.reason ?? '',
+        project_id: input.project_id ?? null,
+      })
+    })
+  }
+
   _eventLogFor(taskId) {
     return readFile(this.eventsPath, 'utf8')
       .then((text) => text.split('\n').filter((line) => line.trim() !== ''))
@@ -331,6 +475,162 @@ export class TaskStore {
         if (error.code === 'ENOENT') return []
         throw error
       })
+  }
+
+  _projectPath(projectId) {
+    assertSafeId(projectId, 'project_id')
+    return path.join(this.projectsDir, `${projectId}.json`)
+  }
+
+  async _readProject(projectId) {
+    await this.init()
+    if (typeof projectId !== 'string' || projectId.length === 0) return undefined
+    return readJsonFile(this._projectPath(projectId), undefined)
+  }
+
+  async _allProjects() {
+    await this.init()
+    const names = (await readdir(this.projectsDir).catch(() => [])).filter((name) => name.endsWith('.json'))
+    const projects = []
+    for (const name of names) {
+      const project = await readJsonFile(path.join(this.projectsDir, name), undefined)
+      if (project) projects.push(project)
+    }
+    return projects
+  }
+
+  async _writeProject(project) {
+    project.updated_at = nowIso()
+    await writeAtomic(this._projectPath(project.project_id), JSON.stringify(project, null, 2) + '\n')
+  }
+
+  async createProject(input, actor) {
+    requireRole(actor, 'orchestrator', 'pt_project_create')
+    if (actor.delegationDepth > 0) throw new Error('权限拒绝：子 Agent 会话不能创建项目；项目只能由顶层岗位统筹创建')
+    if (typeof input.name !== 'string' || input.name.trim() === '') throw new Error('项目名称不能为空')
+    const projectId = input.project_id === undefined ? newId('P') : input.project_id
+    assertSafeId(projectId, 'project_id')
+    if (projectId === DEFAULT_PROJECT_ID) throw new Error('default-project 只用于历史任务迁移，不能作为新项目')
+    return this.withLock(async () => {
+      if (await this._readProject(projectId)) throw new Error(`项目已存在：${projectId}`)
+      const now = nowIso()
+      const project = {
+        version: 1,
+        project_id: projectId,
+        name: input.name,
+        description: input.description ?? '',
+        goal: input.goal ?? '',
+        status: 'ACTIVE',
+        owner_session_id: actor.sessionId,
+        members: [actor.sessionId],
+        approvals: [],
+        legacy: false,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+      }
+      await this._writeProject(project)
+      await this._appendEvent(null, 'project.created', actor, { project_id: projectId, name: project.name, owner_session_id: actor.sessionId })
+      return clone(project)
+    })
+  }
+
+  async getProject(projectId, actor) {
+    requireRole(actor, ['orchestrator', 'project-quality', 'verifier'], 'pt_project_get')
+    const project = await this._readProject(projectId)
+    if (!project) throw new Error(`项目不存在：${projectId}`)
+    if (project.legacy) throw new Error('历史迁移项目不支持项目级查询；请按任务归属查询')
+    if (!isProjectMember(project, actor)) {
+      await this.recordPermissionDenied({ project_id: project.project_id, tool: 'pt_project_get', reason: 'project_access_denied' }, actor)
+      throw new Error(`权限拒绝：当前会话不属于项目 ${project.project_id}，不能执行 pt_project_get`)
+    }
+    return clone(project)
+  }
+
+  async listProjects(actor) {
+    requireRole(actor, ['orchestrator', 'project-quality', 'verifier'], 'pt_project_list')
+    const projects = (await this._allProjects())
+      .filter((project) => !project.legacy && isProjectMember(project, actor))
+      .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
+    return clone(projects)
+  }
+
+  async addProjectMember(input, actor, options = {}) {
+    requireRole(actor, 'orchestrator', 'pt_project_add_member')
+    return this.withLock(async () => {
+      const project = await this._readProject(input.project_id)
+      if (!project) throw new Error(`项目不存在：${input.project_id}`)
+      if (project.legacy) throw new Error('历史迁移项目不能新增成员')
+      if (project.owner_session_id !== actor.sessionId) throw new Error('只有项目所有者可以新增成员')
+      if (typeof input.session_id !== 'string' || input.session_id.trim() === '') throw new Error('session_id 不能为空')
+      if (options.userAccepted !== true) return clone({ added: false, project_id: project.project_id, requires_authorization: true })
+      if (!project.members.includes(input.session_id)) project.members.push(input.session_id)
+      const approval = makeApproval(project.approvals, actor, options.approval, 'pt_project_add_member')
+      project.approvals.push(approval)
+      project.revision += 1
+      await this._writeProject(project)
+      await this._appendEvent(null, 'project.member_added', actor, {
+        project_id: project.project_id,
+        member_session_id: input.session_id,
+        approval_id: approval.approval_id,
+      })
+      return clone({ added: true, project_id: project.project_id, member_session_id: input.session_id, approval_id: approval.approval_id })
+    })
+  }
+
+  async recordProjectApproval(input, actor, approval) {
+    requireRole(actor, 'orchestrator', 'pt_project_add_member')
+    return this.withLock(async () => {
+      const project = await this._readProject(input.project_id)
+      if (!project) throw new Error(`项目不存在：${input.project_id}`)
+      if (project.legacy) throw new Error('历史迁移项目不支持项目审批')
+      if (project.owner_session_id !== actor.sessionId) throw new Error('只有项目所有者可以记录项目审批')
+      const record = makeApproval(project.approvals, actor, approval, 'pt_project_add_member')
+      record.reason = input.reason ?? record.reason
+      project.approvals.push(record)
+      project.revision += 1
+      await this._writeProject(project)
+      await this._appendEvent(null, 'project.approval_decided', actor, { project_id: project.project_id, ...record })
+      return clone(record)
+    })
+  }
+
+  async migrateLegacyProjects() {
+    await this.init()
+    return this.withLock(async () => {
+      const tasks = await this._allTasks()
+      const legacyTasks = tasks.filter((task) => typeof task.project_id !== 'string' || task.project_id === '')
+      if (legacyTasks.length === 0) return { migrated: [] }
+      let project = await this._readProject(DEFAULT_PROJECT_ID)
+      if (!project) {
+        project = {
+          version: 1,
+          project_id: DEFAULT_PROJECT_ID,
+          name: '历史任务迁移项目',
+          description: '仅用于 P1 之前已存在的历史任务；不作为新项目长期模型',
+          goal: '',
+          status: 'ARCHIVED',
+          owner_session_id: null,
+          members: [],
+          approvals: [],
+          legacy: true,
+          created_at: nowIso(),
+          updated_at: nowIso(),
+          revision: 1,
+        }
+        await this._writeProject(project)
+      }
+      const migrated = []
+      for (const task of legacyTasks) {
+        task.project_id = DEFAULT_PROJECT_ID
+        task.legacy_project_migrated = true
+        task.revision += 1
+        await this._writeTask(task)
+        await this._appendEvent(task.task_id, 'project.migrated', null, { project_id: DEFAULT_PROJECT_ID, reason: 'legacy_task_without_project' })
+        migrated.push(task.task_id)
+      }
+      return { project_id: DEFAULT_PROJECT_ID, migrated }
+    })
   }
 
   async recoverStaleRecords() {
@@ -390,6 +690,13 @@ export class TaskStore {
     return this.withLock(async () => {
       if (typeof input.title !== 'string' || input.title.trim() === '') throw new Error('title 不能为空')
       if (typeof input.goal !== 'string' || input.goal.trim() === '') throw new Error('goal 不能为空')
+      if (typeof input.project_id !== 'string' || input.project_id.trim() === '') throw new Error('project_id 必填；任务必须归属一个项目')
+      if (input.project_id === DEFAULT_PROJECT_ID) throw new Error('default-project 只用于历史任务迁移，不能用于新任务')
+      const project = await this._readProject(input.project_id)
+      if (!project) throw new Error(`项目不存在：${input.project_id}`)
+      if (project.legacy) throw new Error('历史迁移项目不能创建新任务')
+      if (project.status !== 'ACTIVE') throw new Error(`项目状态 ${project.status} 不能创建新任务`)
+      requireProjectAccess(project, actor, 'pt_task_create')
       const existing = (await this._allTasks()).find((task) => task.root_session_id === actor.sessionId)
       if (existing) {
         throw new Error(`该岗位统筹会话已绑定任务 ${existing.task_id}；一个会话只承载一个主任务，请新开会话`)
@@ -405,6 +712,7 @@ export class TaskStore {
         version: 1,
         protocol_version: '1.0',
         task_id: taskId,
+        project_id: input.project_id,
         parent_task_id: null,
         root_task_id: taskId,
         title: input.title,
@@ -435,13 +743,19 @@ export class TaskStore {
         rework_started_at: null,
         rework_source_quality_review_id: null,
         rework_completed_at: null,
+        conditional_approval_id: null,
+        cancel_approval_id: null,
+        fail_approval_id: null,
+        delivery_id: null,
+        delivery: null,
+        delivered_at: null,
         failed_at: null,
         failure_reason: null,
         created_at: nowIso(),
         updated_at: nowIso(),
       }
       await this._writeTask(task)
-      await this._appendEvent(taskId, 'task.created', actor, { status: task.status })
+      await this._appendEvent(taskId, 'task.created', actor, { status: task.status, project_id: task.project_id })
       return clone(task)
     })
   }
@@ -1219,6 +1533,22 @@ export class TaskStore {
       if (!review) throw new Error('尚未提交质量审核记录')
       if (review.final_verdict === 'FAIL') throw new Error('质量审核 FAIL，不能完成任务')
       if (review.final_verdict === 'CONDITIONAL') {
+        const hasDecision = options.approval !== undefined || options.userAccepted === true || options.approvalOutcome === 'rejected'
+        const approvalRecord = hasDecision
+          ? {
+              ...makeApproval(task.approvals, actor, {
+                outcome: options.approval?.outcome ?? (options.userAccepted === true ? 'allowed-once' : options.approvalOutcome),
+                callId: options.approval?.callId,
+                reason: options.approval?.reason ?? '条件通过用户决定',
+              }, 'pt_task_complete.conditional'),
+              task_id: task.task_id,
+            }
+          : null
+        if (approvalRecord) {
+          task.approvals.push(approvalRecord)
+          task.conditional_approval_id = approvalRecord.approval_id
+          review.approval_id = approvalRecord.approval_id
+        }
         if (options.userAccepted === true) {
           review.user_accepted = true
         } else if (options.approvalOutcome === 'rejected') {
@@ -1235,12 +1565,30 @@ export class TaskStore {
           await this._appendEvent(task.task_id, 'task.conditional_rejected', actor, {
             quality_review_id: review.quality_review_id,
             rework_round: task.rework_round,
+            approval_id: approvalRecord?.approval_id ?? null,
           })
-          return clone({ completed: false, task_status: task.status, requires_human: task.flags.requires_human })
+          return clone({ completed: false, task_status: task.status, requires_human: task.flags.requires_human, approval_id: approvalRecord?.approval_id ?? null })
         } else {
-          return clone({ completed: false, task_status: task.status, requires_user_acceptance: true, approval_outcome: options.approvalOutcome ?? null })
+          if (approvalRecord) {
+            task.revision += 1
+            await this._writeTask(task)
+            await this._appendEvent(task.task_id, 'approval.decided', actor, approvalRecord)
+          }
+          return clone({ completed: false, task_status: task.status, requires_user_acceptance: true, approval_outcome: options.approvalOutcome ?? null, approval_id: approvalRecord?.approval_id ?? null })
         }
       }
+      const delivery = await this._buildDelivery(task, review)
+      task.delivery_id = delivery.delivery_id
+      task.delivery = delivery
+      task.delivered_at = delivery.created_at
+      await this._appendEvent(task.task_id, 'delivery.created', actor, {
+        delivery_id: delivery.delivery_id,
+        manifest_path: delivery.manifest_path,
+        manifest_sha256: delivery.manifest_sha256,
+        verification_id: delivery.verification_id,
+        quality_review_id: delivery.quality_review_id,
+        artifact_count: delivery.artifacts.length,
+      })
       task.status = STATUS.COMPLETED
       task.flags.awaiting_user_acceptance = false
       task.flags.requires_human = false
@@ -1251,8 +1599,10 @@ export class TaskStore {
         quality_review_id: review.quality_review_id,
         final_verdict: review.final_verdict,
         user_accepted: review.user_accepted === true,
+        approval_id: review.approval_id ?? null,
+        delivery_id: task.delivery_id ?? null,
       })
-      return clone({ completed: true, task_status: task.status, quality_review_id: review.quality_review_id })
+      return clone({ completed: true, task_status: task.status, quality_review_id: review.quality_review_id, approval_id: review.approval_id ?? null, delivery_id: task.delivery_id ?? null })
     })
   }
 
@@ -1265,6 +1615,16 @@ export class TaskStore {
       if (options.userAccepted !== true) {
         return clone({ cancelled: false, task_status: task.status, requires_authorization: true })
       }
+      const approvalRecord = {
+        ...makeApproval(task.approvals, actor, {
+          outcome: options.approval?.outcome ?? 'allowed-once',
+          callId: options.approval?.callId,
+          reason: options.approval?.reason ?? input.reason,
+        }, 'pt_task_cancel'),
+        task_id: task.task_id,
+      }
+      task.approvals.push(approvalRecord)
+      task.cancel_approval_id = approvalRecord.approval_id
       for (const subtask of task.subtasks) {
         for (const assignment of subtask.assignments) {
           if (ACTIVE_ASSIGNMENT.has(assignment.status)) assignment.status = 'CANCELLED'
@@ -1276,8 +1636,8 @@ export class TaskStore {
       task.cancel_reason = input.reason ?? ''
       task.revision += 1
       await this._writeTask(task)
-      await this._appendEvent(task.task_id, 'task.cancelled', actor, { reason: task.cancel_reason })
-      return clone({ cancelled: true, task_status: task.status })
+      await this._appendEvent(task.task_id, 'task.cancelled', actor, { reason: task.cancel_reason, approval_id: approvalRecord.approval_id })
+      return clone({ cancelled: true, task_status: task.status, approval_id: approvalRecord.approval_id })
     })
   }
 
@@ -1290,6 +1650,16 @@ export class TaskStore {
       if (options.userAccepted !== true) {
         return clone({ failed: false, task_status: task.status, requires_authorization: true })
       }
+      const approvalRecord = {
+        ...makeApproval(task.approvals, actor, {
+          outcome: options.approval?.outcome ?? 'allowed-once',
+          callId: options.approval?.callId,
+          reason: options.approval?.reason ?? input.reason,
+        }, 'pt_task_fail'),
+        task_id: task.task_id,
+      }
+      task.approvals.push(approvalRecord)
+      task.fail_approval_id = approvalRecord.approval_id
       for (const subtask of task.subtasks) {
         for (const assignment of subtask.assignments) {
           if (ACTIVE_ASSIGNMENT.has(assignment.status)) assignment.status = 'FAILED'
@@ -1308,8 +1678,8 @@ export class TaskStore {
       task.flags.requires_human = false
       task.revision += 1
       await this._writeTask(task)
-      await this._appendEvent(task.task_id, 'task.failed', actor, { reason: task.failure_reason })
-      return clone({ failed: true, task_status: task.status })
+      await this._appendEvent(task.task_id, 'task.failed', actor, { reason: task.failure_reason, approval_id: approvalRecord.approval_id })
+      return clone({ failed: true, task_status: task.status, approval_id: approvalRecord.approval_id })
     })
   }
 
@@ -1320,13 +1690,12 @@ export class TaskStore {
       requireTaskOwner(task, actor, 'pt_approval_request')
       if (TERMINAL.has(task.status)) throw new Error(`任务已处于终态 ${task.status}`)
       const record = {
-        approval_id: newId('AP'),
+        ...makeApproval(task.approvals, actor, {
+          outcome: approval.outcome,
+          callId: approval.callId,
+          reason: input.reason,
+        }, input.action ?? 'manual'),
         task_id: task.task_id,
-        reason: input.reason ?? '',
-        outcome: approval.outcome,
-        call_id: approval.callId ?? null,
-        recorded_at: nowIso(),
-        recorded_by: actorInfo(actor),
       }
       task.approvals.push(record)
       task.revision += 1
@@ -1339,18 +1708,35 @@ export class TaskStore {
   async getTask(taskId, actor) {
     requireRole(actor, ['orchestrator', 'project-quality', 'verifier'], 'pt_task_get')
     const task = await this._readTask(taskId)
-    requireTaskMember(task, actor, 'pt_task_get')
+    if (!(await this._canReadTask(task, actor))) {
+      await this.recordPermissionDenied({ task_id: task.task_id, tool: 'pt_task_get', reason: 'task_access_denied' }, actor)
+      throw new Error(`权限拒绝：当前会话不属于任务 ${task.task_id}，不能执行 pt_task_get`)
+    }
     return clone(task)
   }
 
   async listTasks(actor, filters = {}) {
     requireRole(actor, ['orchestrator', 'project-quality'], 'pt_task_list')
-    const tasks = (await this._allTasks())
-      .filter((task) => isTaskMember(task, actor))
-      .filter((task) => filters.status === undefined || task.status === filters.status)
-      .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
+    if (filters.project_id !== undefined) {
+      const project = await this._readProject(filters.project_id)
+      if (!project) throw new Error(`项目不存在：${filters.project_id}`)
+      if (project.legacy) throw new Error('历史迁移项目不支持项目级任务查询')
+      if (!isProjectMember(project, actor)) {
+        await this.recordPermissionDenied({ project_id: project.project_id, tool: 'pt_task_list', reason: 'project_access_denied' }, actor)
+        throw new Error(`权限拒绝：当前会话不属于项目 ${project.project_id}，不能执行 pt_task_list`)
+      }
+    }
+    const projectCache = new Map()
+    const tasks = []
+    for (const task of await this._allTasks()) {
+      if (filters.project_id !== undefined && task.project_id !== filters.project_id) continue
+      if (filters.status !== undefined && task.status !== filters.status) continue
+      if (await this._canReadTask(task, actor, projectCache)) tasks.push(task)
+    }
+    tasks.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
     return tasks.map((task) => ({
       task_id: task.task_id,
+      project_id: task.project_id,
       title: task.title,
       goal: task.goal,
       status: task.status,
@@ -1366,9 +1752,161 @@ export class TaskStore {
   async traceTask(taskId, actor) {
     requireRole(actor, ['orchestrator', 'project-quality', 'verifier'], 'pt_task_trace')
     const task = await this._readTask(taskId)
-    requireTaskMember(task, actor, 'pt_task_trace')
+    if (!(await this._canReadTask(task, actor))) {
+      await this.recordPermissionDenied({ task_id: task.task_id, tool: 'pt_task_trace', reason: 'task_access_denied' }, actor)
+      throw new Error(`权限拒绝：当前会话不属于任务 ${task.task_id}，不能执行 pt_task_trace`)
+    }
     const events = await this._eventLogFor(taskId)
     return { task, events }
+  }
+
+  async _buildDelivery(task, review) {
+    const verification = task.verifications.find((item) => item.verification_id === task.current_verification_id)
+    if (!verification) throw new Error('当前任务缺少验证记录，不能生成交付清单')
+    const selected = []
+    for (const subtask of task.subtasks) {
+      const latest = [...subtask.assignments].reverse().find((assignment) => assignment.status === 'SUBMITTED')
+      if (!latest) continue
+      for (const artifact of latest.result?.artifact_refs ?? []) {
+        selected.push({ subtask_id: subtask.subtask_id, assignment_id: latest.assignment_id, artifact })
+      }
+    }
+    if (selected.length === 0) throw new Error('任务没有可交付产物，不能完成任务')
+    const deliveryId = newId('DL')
+    const entries = []
+    const used = new Set()
+    for (const item of selected) {
+      const sourceAbs = resolveInside(task.workspace, item.artifact.path)
+      const info = await stat(sourceAbs)
+      if (!info.isFile()) throw new Error(`交付产物不是文件：${item.artifact.path}`)
+      const hash = await sha256File(sourceAbs)
+      if (item.artifact.sha256 && item.artifact.sha256 !== hash.sha256) {
+        throw new Error(`交付产物哈希不一致：${item.artifact.path}`)
+      }
+      if (item.artifact.size !== undefined && item.artifact.size !== hash.size) {
+        throw new Error(`交付产物大小不一致：${item.artifact.path}`)
+      }
+      let fileName = path.basename(sourceAbs)
+      let deliveryPath = path.join('delivery', 'artifacts', item.assignment_id, fileName)
+      let index = 2
+      while (used.has(deliveryPath)) {
+        const ext = path.extname(fileName)
+        fileName = `${path.basename(sourceAbs, ext)}-${index}${ext}`
+        deliveryPath = path.join('delivery', 'artifacts', item.assignment_id, fileName)
+        index += 1
+      }
+      used.add(deliveryPath)
+      const destination = resolveInside(task.delivery_dir, path.join('artifacts', item.assignment_id, fileName))
+      await mkdir(path.dirname(destination), { recursive: true })
+      await copyFile(sourceAbs, destination)
+      entries.push({
+        artifact_id: newId('ART'),
+        subtask_id: item.subtask_id,
+        assignment_id: item.assignment_id,
+        source_path: item.artifact.path,
+        delivery_path: deliveryPath.split(path.sep).join('/'),
+        sha256: hash.sha256,
+        size: hash.size,
+      })
+    }
+    const createdAt = nowIso()
+    const manifest = {
+      version: 1,
+      delivery_id: deliveryId,
+      project_id: task.project_id,
+      task_id: task.task_id,
+      title: task.title,
+      goal: task.goal,
+      created_at: createdAt,
+      verification_id: verification.verification_id,
+      quality_review_id: review.quality_review_id,
+      final_verdict: review.final_verdict,
+      user_accepted: review.user_accepted === true,
+      acceptance_criteria: clone(task.acceptance_criteria),
+      expected_deliverables: clone(task.deliverables),
+      verifier_results: clone(verification.verifier_results),
+      approval_ids: task.approvals.map((item) => item.approval_id),
+      artifacts: entries,
+    }
+    const manifestText = JSON.stringify(manifest, null, 2) + '\n'
+    const manifestAbs = path.join(task.delivery_dir, 'manifest.json')
+    await writeFile(manifestAbs, manifestText, 'utf8')
+    const manifestSha = createHash('sha256').update(manifestText).digest('hex')
+    return {
+      delivery_id: deliveryId,
+      project_id: task.project_id,
+      manifest_path: 'delivery/manifest.json',
+      manifest_sha256: manifestSha,
+      verification_id: verification.verification_id,
+      quality_review_id: review.quality_review_id,
+      final_verdict: review.final_verdict,
+      user_accepted: review.user_accepted === true,
+      approval_ids: manifest.approval_ids,
+      artifacts: entries,
+      created_at: createdAt,
+    }
+  }
+
+  async auditTask(input, actor) {
+    requireRole(actor, ['orchestrator', 'project-quality', 'verifier'], 'pt_audit_get')
+    const task = await this.getTask(input.task_id, actor)
+    const events = await this._eventLogFor(task.task_id)
+    const eventChain = await this.verifyEventLog()
+    const project = task.project_id ? await this._readProject(task.project_id) : null
+    const projectAccess = project && !project.legacy && isProjectMember(project, actor)
+    const sessionRefs = new Set([task.root_session_id])
+    for (const subtask of task.subtasks ?? []) {
+      for (const assignment of subtask.assignments ?? []) {
+        if (assignment.parent_session_id) sessionRefs.add(assignment.parent_session_id)
+        if (assignment.child_session_id) sessionRefs.add(assignment.child_session_id)
+        if (assignment.session_id) sessionRefs.add(assignment.session_id)
+      }
+    }
+    for (const verification of task.verifications ?? []) {
+      if (verification.reviewer_session_id) sessionRefs.add(verification.reviewer_session_id)
+      if (verification.verifier_session_id) sessionRefs.add(verification.verifier_session_id)
+    }
+    return clone({
+      audited_at: nowIso(),
+      task,
+      project: projectAccess ? project : (project ? { project_id: project.project_id, legacy: project.legacy === true } : null),
+      events,
+      event_chain: eventChain,
+      approvals: task.approvals,
+      delivery: task.delivery,
+      session_refs: [...sessionRefs],
+    })
+  }
+
+  async auditProject(input, actor) {
+    requireRole(actor, 'orchestrator', 'pt_audit_get')
+    const project = await this.getProject(input.project_id, actor)
+    const allTasks = await this._allTasks()
+    const tasks = allTasks.filter((task) => task.project_id === project.project_id)
+    const summaries = tasks.map((task) => ({
+      task_id: task.task_id,
+      title: task.title,
+      status: task.status,
+      revision: task.revision,
+      delivery_id: task.delivery_id ?? null,
+      approval_count: (task.approvals ?? []).length,
+      current_verification_id: task.current_verification_id ?? null,
+      current_quality_review_id: task.current_quality_review_id ?? null,
+      created_at: task.created_at,
+      updated_at: task.updated_at,
+    })).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
+    const taskIds = new Set(tasks.map((task) => task.task_id))
+    const events = (await this._allEvents()).filter((event) => (
+      taskIds.has(event.task_id) || event.payload?.project_id === project.project_id
+    ))
+    const eventChain = await this.verifyEventLog()
+    return clone({
+      audited_at: nowIso(),
+      project,
+      tasks: summaries,
+      events,
+      event_chain: eventChain,
+    })
   }
 
   async _normalizeArtifacts(task, files, actor) {

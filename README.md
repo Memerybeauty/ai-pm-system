@@ -5,7 +5,7 @@
 - 项目版本：V1.0（设计基线）
 - 仓库初始化：2026-12-17
 - 当前阶段：阶段一、阶段二（待验收）；阶段四基础设施进行中（按用户指令提前实施，场景前提尚未完成）
-- 运行状态：`pm-system` 独立 profile、6 个岗位 + Verifier + QA reviewer preset、项目任务服务和角色工具守卫已安装；P0-A/P0-B/P0-C 已实现并有真实 DSH 工程验证，完整主任务端到端验收待完成
+- 运行状态：`pm-system` 独立 profile、6 个岗位 + Verifier + QA reviewer preset、项目任务服务和角色工具守卫已安装；P0-A/P0-B/P0-C/P1 已实现并有真实 DSH 工程验证，完整主任务端到端验收待完成
 
 ## 文档索引
 
@@ -77,8 +77,8 @@
 
 - 实现位置：[packages/pm-runtime](packages/pm-runtime/README.md)。
 - 安装位置：独立 `pm-system` profile；默认 preset 为 `pm-orchestrator`；模型沿用本机 DeepSeek 账号。
-- 当前能力：任务服务、六岗位 + Verifier + QA reviewer preset、任务/委派/质量/审批协议、角色工具守卫、任务事件与追踪；P0-A 状态根外置/路径守卫/任务归属；P0-B 服务端 preset 委派/父子会话/QA 双身份/Review Handoff；P0-C 强制返工、轮次上限、失败重试、启动失败回滚与重启恢复。
-- 当前验证：运行包 17 项测试通过；P0-A 状态隔离/归属/路径守卫通过；P0-B 真实 DSH 验证 `pm-orchestrator → pm-product-manager → pm-orchestrator` 及 QA 执行/reviewer/Verifier；P0-C 真实 DSH 验证 QA FAIL → REWORK → 重新执行 → PASS（质量审核 residual=[]）。完整主任务最终完成、审批、交付审计链和正式业务 E4 尚未完成。详见[P0-A 验证](docs/04-技术系统/evidence/阶段四-P0-A-任务安全与状态控制-2026-12-18.md)、[P0-B 验证](docs/04-技术系统/evidence/阶段四-P0-B-岗位委派与交接-2026-12-18.md)与[P0-C 验证](docs/04-技术系统/evidence/阶段四-P0-C-返工与异常恢复-2026-12-18.md)。
+- 当前能力：任务服务、六岗位 + Verifier + QA reviewer preset、任务/委派/质量/审批协议、角色工具守卫、任务事件与追踪；P0-A 状态根外置/路径守卫/任务归属；P0-B 服务端 preset 委派/父子会话/QA 双身份/Review Handoff；P0-C 强制返工、轮次上限、失败重试、启动失败回滚与重启恢复；P1 Project 契约、审批记录、交付 manifest、事件哈希链与权限审计。
+- 当前验证：运行包 23 项测试通过；P0-A 状态隔离/归属/路径守卫通过；P0-B 真实 DSH 验证 `pm-orchestrator → pm-product-manager → pm-orchestrator` 及 QA 执行/reviewer/Verifier；P0-C 真实 DSH 验证 QA FAIL → REWORK → 重新执行 → PASS（质量审核 residual=[]）；P1 真实 DSH 验证 Project→Task→QA PASS→Delivery→Audit，跨项目读取被拒并写入权限审计，事件哈希链有效。正式业务 E4 尚未完成。详见[P0-A 验证](docs/04-技术系统/evidence/阶段四-P0-A-任务安全与状态控制-2026-12-18.md)、[P0-B 验证](docs/04-技术系统/evidence/阶段四-P0-B-岗位委派与交接-2026-12-18.md)、[P0-C 验证](docs/04-技术系统/evidence/阶段四-P0-C-返工与异常恢复-2026-12-18.md)与[P1 验证](docs/04-技术系统/evidence/阶段四-P1-Verifier-审批-审计-交付-2026-12-18.md)。
 
 ## 使用约定
 

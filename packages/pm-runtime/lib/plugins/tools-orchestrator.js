@@ -111,9 +111,75 @@ export function apply(ctx) {
   }))
 
   register(tool({
-    name: 'pt_task_create',
-    description: '创建主任务记录（仅岗位统筹）。一个岗位统筹会话只能承载一个主任务。acceptance_criteria 必填，至少包含一项可验证标准。',
+    name: 'pt_project_create',
+    description: '创建项目（仅岗位统筹）。任务必须归属项目；创建后返回 project_id 和 owner_session_id。default-project 仅供历史迁移，不能手工创建。',
     parameters: obj({
+      name: { type: 'string' },
+      description: { type: 'string' },
+      goal: { type: 'string' },
+    }, ['name']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return store.createProject(args, actor)
+    },
+  }))
+
+  register(tool({
+    name: 'pt_project_get',
+    description: '读取当前会话有权访问的项目（仅岗位统筹）。跨项目或无成员资格时拒绝。',
+    parameters: obj({
+      project_id: { type: 'string' },
+    }, ['project_id']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return store.getProject(args.project_id, actor)
+    },
+  }))
+
+  register(tool({
+    name: 'pt_project_list',
+    description: '列出当前会话所属项目（仅岗位统筹）。',
+    parameters: obj({}),
+    async execute(_args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return { projects: await store.listProjects(actor) }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_project_add_member',
+    description: '向项目添加成员会话（仅项目所有者，必须经用户审批）。授权后该会话可创建该项目下的任务并进行项目级读取/审计。',
+    parameters: obj({
+      project_id: { type: 'string' },
+      session_id: { type: 'string' },
+      reason: { type: 'string' },
+    }, ['project_id', 'session_id', 'reason']),
+    timeoutMs: 600000,
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const project = await store.getProject(args.project_id, actor)
+      if (project.owner_session_id !== actor.sessionId) throw new Error('只有项目所有者可以新增成员')
+      const outcome = await askApproval(exec, 'pt_project_add_member', `项目 ${args.project_id} 添加成员 ${args.session_id}：${args.reason}`)
+      if (outcome !== 'allowed-once') {
+        const record = await store.recordProjectApproval({ project_id: args.project_id, reason: args.reason }, actor, { outcome, callId: exec.callId })
+        return { added: false, approval_outcome: outcome, approval_id: record.approval_id }
+      }
+      return store.addProjectMember(args, actor, {
+        userAccepted: true,
+        approval: { outcome, callId: exec.callId, reason: args.reason },
+      })
+    },
+  }))
+
+  register(tool({
+    name: 'pt_task_create',
+    description: '创建主任务记录（仅岗位统筹）。必须指定当前会话所属项目的 project_id；一个岗位统筹会话只能承载一个主任务。acceptance_criteria 必填。',
+    parameters: obj({
+      project_id: { type: 'string', description: '必填；必须是当前会话所属项目。' },
       title: { type: 'string' },
       goal: { type: 'string' },
       background: { type: 'string' },
@@ -122,7 +188,7 @@ export function apply(ctx) {
       deliverables: arrayOf({ type: 'string' }),
       acceptance_criteria: arrayOf(criteriaItem),
       required_capabilities: arrayOf({ type: 'string' }),
-    }, ['title', 'goal', 'acceptance_criteria']),
+    }, ['project_id', 'title', 'goal', 'acceptance_criteria']),
     async execute(args, exec) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
@@ -278,13 +344,16 @@ export function apply(ctx) {
       const task = await store.getTask(args.task_id, actor)
       const review = task.quality_reviews.find((item) => item.quality_review_id === task.current_quality_review_id)
       let outcome
+      let reason
       if (review?.final_verdict === 'CONDITIONAL') {
         const residual = (review.residual_issues ?? []).join('；')
-        outcome = await askApproval(exec, 'pt_task_complete', `任务 ${task.task_id} 条件通过：请确认接受遗留问题：${residual || '见质量审核记录'}`)
+        reason = `任务 ${task.task_id} 条件通过：请确认接受遗留问题：${residual || '见质量审核记录'}`
+        outcome = await askApproval(exec, 'pt_task_complete', reason)
       }
       return store.completeTask(args, actor, {
         userAccepted: outcome === 'allowed-once',
         approvalOutcome: outcome,
+        ...(outcome === undefined ? {} : { approval: { outcome, callId: exec.callId, reason } }),
       })
     },
   }))
@@ -300,10 +369,16 @@ export function apply(ctx) {
     async execute(args, exec) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
-      const outcome = await askApproval(exec, 'pt_task_cancel', `取消任务 ${args.task_id}：${args.reason}`)
-      if (outcome !== 'allowed-once') return { cancelled: false, approval_outcome: outcome }
       const before = await store.getTask(args.task_id, actor)
-      const result = await store.cancelTask(args, actor, { userAccepted: true })
+      const outcome = await askApproval(exec, 'pt_task_cancel', `取消任务 ${args.task_id}：${args.reason}`)
+      if (outcome !== 'allowed-once') {
+        const record = await store.recordApproval({ task_id: args.task_id, reason: args.reason, action: 'pt_task_cancel' }, actor, { outcome, callId: exec.callId })
+        return { cancelled: false, approval_outcome: outcome, approval_id: record.approval_id }
+      }
+      const result = await store.cancelTask(args, actor, {
+        userAccepted: true,
+        approval: { outcome, callId: exec.callId, reason: args.reason },
+      })
       const cleanup = await interruptTaskChildren(exec, before)
       return { ...result, interrupted: cleanup.interrupted }
     },
@@ -320,10 +395,16 @@ export function apply(ctx) {
     async execute(args, exec) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
-      const outcome = await askApproval(exec, 'pt_task_fail', `失败任务 ${args.task_id}：${args.reason}`)
-      if (outcome !== 'allowed-once') return { failed: false, approval_outcome: outcome }
       const before = await store.getTask(args.task_id, actor)
-      const result = await store.failTask(args, actor, { userAccepted: true })
+      const outcome = await askApproval(exec, 'pt_task_fail', `失败任务 ${args.task_id}：${args.reason}`)
+      if (outcome !== 'allowed-once') {
+        const record = await store.recordApproval({ task_id: args.task_id, reason: args.reason, action: 'pt_task_fail' }, actor, { outcome, callId: exec.callId })
+        return { failed: false, approval_outcome: outcome, approval_id: record.approval_id }
+      }
+      const result = await store.failTask(args, actor, {
+        userAccepted: true,
+        approval: { outcome, callId: exec.callId, reason: args.reason },
+      })
       const cleanup = await interruptTaskChildren(exec, before)
       return { ...result, interrupted: cleanup.interrupted }
     },
@@ -344,14 +425,52 @@ export function apply(ctx) {
 
   register(tool({
     name: 'pt_task_list',
-    description: '列出任务摘要（岗位统筹、项目与质量）。可按状态过滤。',
+    description: '列出任务摘要（岗位统筹、项目与质量）。可按项目或状态过滤；项目成员可查看该项目全部任务。',
     parameters: obj({
+      project_id: { type: 'string' },
       status: { type: 'string', enum: Object.values(STATUS) },
     }),
     async execute(args, exec) {
       const actor = requireCaller(exec, 'orchestrator')
       const store = await getTaskStore()
       return { tasks: await store.listTasks(actor, args) }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_delivery_get',
+    description: '读取任务交付清单引用（仅岗位统筹）。交付在任务完成时生成；返回 delivery_id、manifest_path、hash、产物条目和验证/质量关联。',
+    parameters: obj({
+      task_id: { type: 'string' },
+    }, ['task_id']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      const task = await store.getTask(args.task_id, actor)
+      return {
+        task_id: task.task_id,
+        project_id: task.project_id,
+        status: task.status,
+        delivery_id: task.delivery_id ?? null,
+        delivery: task.delivery ?? null,
+      }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_audit_get',
+    description: '只读查询任务或项目的审计链（仅岗位统筹）。task_id 返回任务、事件哈希链、审批、交付和会话引用；project_id 返回项目任务摘要与事件。',
+    parameters: obj({
+      task_id: { type: 'string' },
+      project_id: { type: 'string' },
+    }),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      if (args.task_id !== undefined && args.project_id !== undefined) throw new Error('task_id 与 project_id 只能传一个')
+      if (args.task_id !== undefined) return store.auditTask({ task_id: args.task_id }, actor)
+      if (args.project_id !== undefined) return store.auditProject({ project_id: args.project_id }, actor)
+      throw new Error('需要 task_id 或 project_id')
     },
   }))
 
