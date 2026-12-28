@@ -43,3 +43,9 @@ node --test packages/pm-workbench/test/workbench.test.mjs
 ## 安装
 
 由当前 DSH profile 的 Plugin Manager 安装本 bundle；Host 相对引用同一仓库的 `packages/pm-runtime/lib/store.js`。本安装针对当前桌面工作台评估，不改变 `pm-runtime` 的任务服务、preset 或状态根。
+
+## 人工验收操作
+
+带有“待业务验收”的任务需检查验收条件、结果引用和质量结论，再选择通过或退回，并记录理由。最终交付预览在生成交付清单后提供。若页面提示审核已变化，请刷新并重新核对当前版本。条件通过的任务要另行核实遗留项。操作不会部署或对外发布。
+
+对不超过 2 MiB 的可预览文本或图片，服务端使用交付记录的 SHA-256 核对原始内容。无摘要历史记录仍可查看，无法证明内容未变。缺少摘要与显式无效摘要的处理不同，后者会拒绝预览。

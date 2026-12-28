@@ -41,6 +41,11 @@ test('工具注册名称与岗位面一致', async () => {
   for (const name of names) assert.ok(ROLE_TOOL_ALLOW.orchestrator.includes(name), `orchestrator missing allow for ${name}`)
   assert.ok(names.has('pt_task_dispatch'))
   assert.ok(names.has('pt_capability_list'))
+  const createTool = fake.tools.find((item) => item.name === 'pt_task_create')
+  assert.equal(createTool.parameters.properties.require_business_acceptance.type, 'boolean')
+  const completeTool = fake.tools.find((item) => item.name === 'pt_task_complete')
+  assert.match(completeTool.description, /业务验收/)
+  assert.match(completeTool.description, /绑定当前质量审核记录/)
 
   for (const role of ['product-manager', 'tech-research', 'algorithm-engineer', 'developer']) {
     const roleFake = fakeContext()

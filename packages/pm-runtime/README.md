@@ -149,3 +149,9 @@ P1 已通过真实 DSH 运行：Project `P-20261218-729fc15c` 下创建任务 `T
 - P1 已覆盖 Project、审批记录、交付 manifest、事件哈希链和权限审计；P3 最小工作台已作为独立包 `packages/pm-workbench` 安装到 `desktop` profile，支持项目/任务查看、交付预览、PASS 完成和条件通过接受/拒绝，完整工作台仍待扩展。
 - 已通过真实模型验证主任务委派、QA 审核、FAIL→REWORK→PASS、项目归属、交付和审计查询；真实 DSH 用户审批和项目成员授权需交互式 answerer，由隔离测试覆盖。
 - `load_workspace_dependencies` 的 `source` 指向本机 `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime`；应用迁移后需更新。
+
+## 人工业务验收
+
+创建任务时将 `require_business_acceptance` 设为布尔值 `true`，用于需要业务负责人确认的交付。未设置的历史任务沿用原有规则。技术审核 PASS 后任务仍为 VERIFYING，等待在工作台决定或通过统筹的完成工具请求审批。条件通过仍须确认遗留项。拒绝会触发返工，新的审核需要新的决定。业务验收不授权发布。
+
+工作台的接受和拒绝请求必须带上用户看到的 `quality_review_id`。调用 TaskStore.completeTask 的集成方也须在第三个参数传递该字段。旧页面需刷新，缺失或过期时重新查看当前审核再作决定。升级时须同步更新运行包和工作台，不能只回滚运行包，否则旧逻辑会忽略业务验收要求。回滚前暂停相关任务，保留状态和审计记录。

@@ -250,6 +250,13 @@ function buildReworkContext(task) {
   }
 }
 
+export function acceptanceKindFor(task, review) {
+  if (!review) return null
+  if (review.final_verdict === 'CONDITIONAL') return 'conditional'
+  if (review.final_verdict === 'PASS' && (task.require_business_acceptance === true || review.requires_business_acceptance === true)) return 'business'
+  return null
+}
+
 async function readJsonFile(file, fallback) {
   try {
     return JSON.parse(await readFile(file, 'utf8'))
@@ -691,6 +698,9 @@ export class TaskStore {
     return this.withLock(async () => {
       if (typeof input.title !== 'string' || input.title.trim() === '') throw new Error('title 不能为空')
       if (typeof input.goal !== 'string' || input.goal.trim() === '') throw new Error('goal 不能为空')
+      if (input.require_business_acceptance !== undefined && typeof input.require_business_acceptance !== 'boolean') {
+        throw new Error('require_business_acceptance 必须是布尔值')
+      }
       if (typeof input.project_id !== 'string' || input.project_id.trim() === '') throw new Error('project_id 必填；任务必须归属一个项目')
       if (input.project_id === DEFAULT_PROJECT_ID) throw new Error('default-project 只用于历史任务迁移，不能用于新任务')
       const project = await this._readProject(input.project_id)
@@ -744,7 +754,9 @@ export class TaskStore {
         rework_started_at: null,
         rework_source_quality_review_id: null,
         rework_completed_at: null,
+        require_business_acceptance: input.require_business_acceptance === true,
         conditional_approval_id: null,
+        business_acceptance_approval_id: null,
         cancel_approval_id: null,
         fail_approval_id: null,
         delivery_id: null,
@@ -1482,6 +1494,7 @@ export class TaskStore {
         residual_issues: residualIssues,
         summary: input.summary ?? '',
         final_verdict: finalVerdict,
+        requires_business_acceptance: finalVerdict === 'PASS' && task.require_business_acceptance === true,
         user_accepted: false,
         reviewed_by: actorInfo(actor),
         reviewed_at: nowIso(),
@@ -1491,7 +1504,8 @@ export class TaskStore {
       verification.review_handoff_status = 'USED'
       verification.reviewer_session_id = actor.sessionId
       task.current_quality_review_id = review.quality_review_id
-      task.flags.awaiting_user_acceptance = finalVerdict === 'CONDITIONAL'
+      const acceptanceKind = acceptanceKindFor(task, review)
+      task.flags.awaiting_user_acceptance = acceptanceKind !== null
       if (finalVerdict === 'FAIL') {
         task.status = STATUS.REWORK
         task.rework_round += 1
@@ -1512,6 +1526,8 @@ export class TaskStore {
         review_handoff_id: verification.review_handoff_id,
         rework_round: task.rework_round,
         rework_required: task.rework_required,
+        acceptance_kind: acceptanceKind,
+        awaiting_user_acceptance: task.flags.awaiting_user_acceptance,
       })
       return clone({
         task_id: task.task_id,
@@ -1519,6 +1535,8 @@ export class TaskStore {
         final_verdict: finalVerdict,
         task_status: task.status,
         awaiting_user_acceptance: task.flags.awaiting_user_acceptance,
+        acceptance_kind: acceptanceKind,
+        requires_business_acceptance: review.requires_business_acceptance,
         rework_round: task.rework_round,
         requires_human: task.flags.requires_human,
       })
@@ -1534,21 +1552,29 @@ export class TaskStore {
       const review = task.quality_reviews.find((item) => item.quality_review_id === task.current_quality_review_id)
       if (!review) throw new Error('尚未提交质量审核记录')
       if (review.final_verdict === 'FAIL') throw new Error('质量审核 FAIL，不能完成任务')
-      if (review.final_verdict === 'CONDITIONAL') {
+      const acceptanceKind = acceptanceKindFor(task, review)
+      if (acceptanceKind !== null && review.user_accepted !== true) {
         const hasDecision = options.approval !== undefined || options.userAccepted === true || options.approvalOutcome === 'rejected'
-        const approvalRecord = hasDecision
-          ? {
-              ...makeApproval(task.approvals, actor, {
-                outcome: options.approval?.outcome ?? (options.userAccepted === true ? 'allowed-once' : options.approvalOutcome),
-                callId: options.approval?.callId,
-                reason: options.approval?.reason ?? '条件通过用户决定',
-              }, 'pt_task_complete.conditional'),
-              task_id: task.task_id,
-            }
-          : null
-        if (approvalRecord) {
+        let approvalRecord = null
+        if (hasDecision) {
+          const boundReviewId = options.quality_review_id ?? options.qualityReviewId ?? options.review_id ?? options.reviewId
+          if (boundReviewId !== review.quality_review_id) {
+            throw new Error('审批必须绑定当前质量审核ID，审核已变化时请重新确认')
+          }
+          const action = acceptanceKind === 'conditional' ? 'pt_task_complete.conditional' : 'pt_task_complete.business_acceptance'
+          approvalRecord = {
+            ...makeApproval(task.approvals, actor, {
+              outcome: options.approval?.outcome ?? (options.userAccepted === true ? 'allowed-once' : options.approvalOutcome),
+              callId: options.approval?.callId,
+              reason: options.approval?.reason ?? (acceptanceKind === 'conditional' ? '条件通过用户决定' : '业务验收用户决定'),
+            }, action),
+            task_id: task.task_id,
+            quality_review_id: review.quality_review_id,
+            acceptance_kind: acceptanceKind,
+          }
           task.approvals.push(approvalRecord)
-          task.conditional_approval_id = approvalRecord.approval_id
+          if (acceptanceKind === 'conditional') task.conditional_approval_id = approvalRecord.approval_id
+          else task.business_acceptance_approval_id = approvalRecord.approval_id
           review.approval_id = approvalRecord.approval_id
         }
         if (options.userAccepted === true) {
@@ -1564,19 +1590,33 @@ export class TaskStore {
           if (task.rework_round >= this.maxReworkRounds) task.flags.requires_human = true
           task.revision += 1
           await this._writeTask(task)
-          await this._appendEvent(task.task_id, 'task.conditional_rejected', actor, {
+          await this._appendEvent(task.task_id, acceptanceKind === 'conditional' ? 'task.conditional_rejected' : 'task.business_acceptance_rejected', actor, {
             quality_review_id: review.quality_review_id,
+            acceptance_kind: acceptanceKind,
             rework_round: task.rework_round,
             approval_id: approvalRecord?.approval_id ?? null,
           })
-          return clone({ completed: false, task_status: task.status, requires_human: task.flags.requires_human, approval_id: approvalRecord?.approval_id ?? null })
+          return clone({
+            completed: false,
+            task_status: task.status,
+            requires_human: task.flags.requires_human,
+            approval_id: approvalRecord?.approval_id ?? null,
+            acceptance_kind: acceptanceKind,
+          })
         } else {
           if (approvalRecord) {
             task.revision += 1
             await this._writeTask(task)
             await this._appendEvent(task.task_id, 'approval.decided', actor, approvalRecord)
           }
-          return clone({ completed: false, task_status: task.status, requires_user_acceptance: true, approval_outcome: options.approvalOutcome ?? null, approval_id: approvalRecord?.approval_id ?? null })
+          return clone({
+            completed: false,
+            task_status: task.status,
+            requires_user_acceptance: true,
+            approval_outcome: options.approvalOutcome ?? null,
+            approval_id: approvalRecord?.approval_id ?? null,
+            acceptance_kind: acceptanceKind,
+          })
         }
       }
       task.completion_source = options.source ?? 'orchestrator'
@@ -1601,12 +1641,14 @@ export class TaskStore {
       await this._appendEvent(task.task_id, 'task.completed', actor, {
         quality_review_id: review.quality_review_id,
         final_verdict: review.final_verdict,
+        acceptance_kind: acceptanceKind,
+        requires_business_acceptance: review.requires_business_acceptance === true,
         user_accepted: review.user_accepted === true,
         approval_id: review.approval_id ?? null,
         delivery_id: task.delivery_id ?? null,
         completion_source: task.completion_source,
       })
-      return clone({ completed: true, task_status: task.status, quality_review_id: review.quality_review_id, approval_id: review.approval_id ?? null, delivery_id: task.delivery_id ?? null, completion_source: task.completion_source })
+      return clone({ completed: true, task_status: task.status, quality_review_id: review.quality_review_id, acceptance_kind: acceptanceKind, approval_id: review.approval_id ?? null, delivery_id: task.delivery_id ?? null, completion_source: task.completion_source })
     })
   }
 
@@ -1825,6 +1867,8 @@ export class TaskStore {
       verification_id: verification.verification_id,
       quality_review_id: review.quality_review_id,
       final_verdict: review.final_verdict,
+      acceptance_kind: acceptanceKindFor(task, review),
+      require_business_acceptance: task.require_business_acceptance === true,
       user_accepted: review.user_accepted === true,
       completion_source: task.completion_source ?? null,
       acceptance_criteria: clone(task.acceptance_criteria),
@@ -1845,6 +1889,8 @@ export class TaskStore {
       verification_id: verification.verification_id,
       quality_review_id: review.quality_review_id,
       final_verdict: review.final_verdict,
+      acceptance_kind: manifest.acceptance_kind,
+      require_business_acceptance: manifest.require_business_acceptance,
       user_accepted: review.user_accepted === true,
       approval_ids: manifest.approval_ids,
       artifacts: entries,
