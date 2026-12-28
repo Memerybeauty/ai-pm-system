@@ -257,6 +257,24 @@ export function acceptanceKindFor(task, review) {
   return null
 }
 
+function resolveApprovalOutcome(options) {
+  const fromApproval = options.approval?.outcome
+  const fromOption = options.approvalOutcome
+  if (fromApproval !== undefined && fromOption !== undefined && fromApproval !== fromOption) {
+    throw new Error('审批结果矛盾：approval.outcome 与 approvalOutcome 不一致')
+  }
+  const outcome = fromApproval ?? fromOption
+  // An empty approval must never inherit makeApproval's default grant.
+  if (options.approval !== undefined && !outcome) throw new Error('审批缺少明确结果')
+  if (options.userAccepted === true && outcome !== undefined && outcome !== 'allowed-once') {
+    throw new Error('审批结果矛盾：userAccepted=true 不能与未允许的审批结果同时使用')
+  }
+  if (options.userAccepted !== true && outcome === 'allowed-once') {
+    throw new Error('审批结果矛盾：allowed-once 必须同时设置 userAccepted=true')
+  }
+  return outcome
+}
+
 async function readJsonFile(file, fallback) {
   try {
     return JSON.parse(await readFile(file, 'utf8'))
@@ -1552,19 +1570,19 @@ export class TaskStore {
       const review = task.quality_reviews.find((item) => item.quality_review_id === task.current_quality_review_id)
       if (!review) throw new Error('尚未提交质量审核记录')
       if (review.final_verdict === 'FAIL') throw new Error('质量审核 FAIL，不能完成任务')
+      const decisionOutcome = resolveApprovalOutcome(options)
       const acceptanceKind = acceptanceKindFor(task, review)
       if (acceptanceKind !== null && review.user_accepted !== true) {
-        const hasDecision = options.approval !== undefined || options.userAccepted === true || options.approvalOutcome === 'rejected'
+        const hasDecision = options.approval !== undefined || options.userAccepted === true || decisionOutcome === 'rejected'
         let approvalRecord = null
         if (hasDecision) {
-          const boundReviewId = options.quality_review_id ?? options.qualityReviewId ?? options.review_id ?? options.reviewId
-          if (boundReviewId !== review.quality_review_id) {
+          if (options.quality_review_id !== review.quality_review_id) {
             throw new Error('审批必须绑定当前质量审核ID，审核已变化时请重新确认')
           }
           const action = acceptanceKind === 'conditional' ? 'pt_task_complete.conditional' : 'pt_task_complete.business_acceptance'
           approvalRecord = {
             ...makeApproval(task.approvals, actor, {
-              outcome: options.approval?.outcome ?? (options.userAccepted === true ? 'allowed-once' : options.approvalOutcome),
+              outcome: decisionOutcome ?? (options.userAccepted === true ? 'allowed-once' : undefined),
               callId: options.approval?.callId,
               reason: options.approval?.reason ?? (acceptanceKind === 'conditional' ? '条件通过用户决定' : '业务验收用户决定'),
             }, action),
@@ -1579,7 +1597,7 @@ export class TaskStore {
         }
         if (options.userAccepted === true) {
           review.user_accepted = true
-        } else if (options.approvalOutcome === 'rejected') {
+        } else if (decisionOutcome === 'rejected') {
           task.status = STATUS.REWORK
           task.rework_round += 1
           task.flags.awaiting_user_acceptance = false
@@ -1613,7 +1631,7 @@ export class TaskStore {
             completed: false,
             task_status: task.status,
             requires_user_acceptance: true,
-            approval_outcome: options.approvalOutcome ?? null,
+            approval_outcome: decisionOutcome ?? null,
             approval_id: approvalRecord?.approval_id ?? null,
             acceptance_kind: acceptanceKind,
           })

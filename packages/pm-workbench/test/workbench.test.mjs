@@ -144,6 +144,13 @@ test('工作台业务验收绑定当前审核、区分文案并拒绝普通完�
   )
   assert.equal(staleStore.calls.length, 0)
 
+  const missingIdStore = fakeStore(business)
+  await assert.rejects(
+    () => performTaskAction(missingIdStore, { task_id: 'T-1', decision: 'accept' }),
+    /质量审核ID/,
+  )
+  assert.equal(missingIdStore.calls.length, 0)
+
   await assert.rejects(
     () => performTaskAction(fakeStore(business), { task_id: 'T-1', decision: 'complete' }),
     /业务验收/,

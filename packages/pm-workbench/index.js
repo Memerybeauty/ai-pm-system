@@ -55,9 +55,6 @@ function summarizeTask(task, projectById) {
   const verification = verificationOf(task)
   const assignment = latestAssignment(task)
   const action = actionState(task, review)
-  const pendingConditional = task.status === 'VERIFYING' && review?.final_verdict === 'CONDITIONAL' && review?.user_accepted !== true
-  const pendingBusinessAcceptance = task.status === 'VERIFYING' && review?.final_verdict === 'PASS'
-    && task.require_business_acceptance === true && review?.user_accepted !== true
   return {
     task_id: task.task_id,
     project_id: task.project_id ?? null,
@@ -71,8 +68,8 @@ function summarizeTask(task, projectById) {
     qa_verdict: review?.final_verdict ?? null,
     acceptance_kind: acceptanceKindFor(task, review),
     require_business_acceptance: task.require_business_acceptance === true,
-    pending_conditional: pendingConditional,
-    pending_business_acceptance: pendingBusinessAcceptance,
+    pending_conditional: action === 'conditional',
+    pending_business_acceptance: action === 'business',
     can_complete: action === 'complete',
     action,
     current_role: assignment?.to_role ?? null,
@@ -141,9 +138,8 @@ export async function buildTaskDetail(store, taskId) {
     ...audit,
     action,
     can_complete: action === 'complete',
-    pending_conditional: task.status === 'VERIFYING' && review?.final_verdict === 'CONDITIONAL' && review?.user_accepted !== true,
-    pending_business_acceptance: task.status === 'VERIFYING' && review?.final_verdict === 'PASS'
-      && task.require_business_acceptance === true && review?.user_accepted !== true,
+    pending_conditional: action === 'conditional',
+    pending_business_acceptance: action === 'business',
     require_business_acceptance: task.require_business_acceptance === true,
     acceptance_kind: acceptanceKindFor(task, review),
   }
@@ -249,7 +245,7 @@ export async function performTaskAction(store, input) {
   const result = await store.completeTask({ task_id: task.task_id }, actor, accepted ? {
     userAccepted: true,
     source: 'workbench',
-    quality_review_id: review.quality_review_id,
+    quality_review_id: input.quality_review_id,
     approval: {
       outcome: 'allowed-once',
       callId: 'workbench',
@@ -259,7 +255,7 @@ export async function performTaskAction(store, input) {
   } : {
     approvalOutcome: 'rejected',
     source: 'workbench',
-    quality_review_id: review.quality_review_id,
+    quality_review_id: input.quality_review_id,
     approval: {
       outcome: 'rejected',
       callId: 'workbench',

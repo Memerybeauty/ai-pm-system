@@ -958,6 +958,38 @@ test('业务验收审批绑定当前审核，旧审核ID的过期决定被拒绝
   assert.equal(task.approvals.at(-1).quality_review_id, secondReview.quality_review_id)
 })
 
+test('审批结果矛盾时报错且不写入任务', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-business-contradiction', { require_business_acceptance: true })
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-business-contradiction'))
+  const submitted = await passVerification(store, taskId, actor, 's-qa-business-contradiction', 's-ver-business-contradiction')
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, submitted.reviewer)
+  assert.equal(review.final_verdict, 'PASS')
+  const before = await store.getTask(taskId, actor)
+  const attempts = [
+    { userAccepted: true, approvalOutcome: 'rejected', quality_review_id: review.quality_review_id },
+    { userAccepted: true, quality_review_id: review.quality_review_id, approval: { outcome: 'rejected' } },
+    { userAccepted: true, quality_review_id: review.quality_review_id, approval: { outcome: 'allowed-once' }, approvalOutcome: 'rejected' },
+    { quality_review_id: review.quality_review_id, approval: { outcome: 'allowed-once' } },
+  ]
+  for (const options of attempts) {
+    await assert.rejects(store.completeTask({ task_id: taskId }, actor, options), /审批结果矛盾/)
+  }
+  const after = await store.getTask(taskId, actor)
+  assert.equal(after.status, before.status)
+  assert.equal(after.revision, before.revision)
+  assert.equal(after.approvals.length, 0)
+  assert.equal(after.quality_reviews.at(-1).user_accepted, false)
+  assert.equal(after.flags.awaiting_user_acceptance, true)
+  assert.equal(after.delivery, null)
+})
+
 test('旧任务缺少 require_business_acceptance 时 PASS 直接完成', async (t) => {
   const { store } = await createStore(t)
   const { actor, taskId } = await createPlannedTask(store, 's-orch-legacy-business')
@@ -1210,6 +1242,10 @@ test('工作台与真实任务服务：重载后退回、复审、交付与预�
   })
   assert.equal((await buildTaskDetail(store, taskId)).action, 'business')
   await assert.rejects(act('complete', first))
+  await assert.rejects(store.completeTask({ task_id: taskId }, actor, {
+    quality_review_id: first, approval: {},
+  }), /缺少明确结果/)
+  assert.equal((await store.getTask(taskId, actor)).approvals.length, 0)
   assert.equal((await act('reject', first)).result.task_status, STATUS.REWORK)
   await assert.rejects(store.submitVerification({ task_id: taskId }, actor))
   const second = await submitRound(2)
