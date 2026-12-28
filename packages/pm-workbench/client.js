@@ -1522,23 +1522,19 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.locale.register(NS, 'zh', zh), 'pm-workbench: zh dictionary')
         ctx.effect(() => ctx.locale.register(NS, 'en', en), 'pm-workbench: en dictionary')
         const t = ctx.locale.bind(NS)
-        const offMain = ctx.slots.register({
+        ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: PANEL_ID,
           locale: NS,
           inject: () => ({ t }),
-        }, App)
-        const offRow = ctx.slots.register({
+        }, App))
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 3,
           label: () => t('nav'),
           locale: NS,
-        }, (owner = {}) => h(SidebarIcon, { size: owner.size ?? 18 }))
-        return () => {
-          if (typeof offRow === 'function') offRow()
-          if (typeof offMain === 'function') offMain()
-        }
+        }, (owner = {}) => h(SidebarIcon, { size: owner.size ?? 18 })))
       },
     }
   },
