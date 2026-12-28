@@ -845,6 +845,10 @@ test('业务验收：PASS 等待人工验收，接受后交付并可重载', asy
     reopened.completeTask({ task_id: taskId }, actor, { userAccepted: true }),
     /质量审核ID/,
   )
+  await assert.rejects(
+    reopened.completeTask({ task_id: taskId }, actor, { userAccepted: true, qualityReviewId: review.quality_review_id }),
+    /质量审核ID/,
+  )
   const accepted = await reopened.completeTask({ task_id: taskId }, actor, {
     userAccepted: true,
     quality_review_id: review.quality_review_id,

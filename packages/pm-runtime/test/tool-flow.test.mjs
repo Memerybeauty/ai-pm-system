@@ -167,6 +167,20 @@ test('通过工具层走通完整任务协议', async (t) => {
   assert.equal(finalTask.status, 'COMPLETED')
   assert.equal(finalTask.subtasks[0].assignments[0].result.status, 'done')
   assert.equal(finalTask.verifications[0].review_handoff_status, 'USED')
+  const scenario = await orchestrator.get('pt_scenario_plan').execute({
+    project_id: project.project_id,
+    goal: '对调研效果做复盘',
+  }, orchExec)
+  assert.equal(scenario.scenario, '效果复盘')
+  assert.equal(scenario.needs_clarification, false)
+  assert.equal(scenario.plan.pt_task_create.require_business_acceptance, true)
+  assert.ok(scenario.evidence_refs.some((item) => item.task_id === taskId))
+  const unclearScenario = await orchestrator.get('pt_scenario_plan').execute({
+    project_id: project.project_id,
+    goal: '帮我处理一下这个',
+  }, orchExec)
+  assert.equal(unclearScenario.needs_clarification, true)
+  assert.equal(unclearScenario.plan, null)
   assert.deepEqual(starts.map((item) => item.request.agentPreset), ['pm-product-manager', 'pm-quality-reviewer'])
   assert.equal(starts[0].request.parent, orchExec.agent)
   assert.equal(starts[0].request.cwd, dispatched.workspace)

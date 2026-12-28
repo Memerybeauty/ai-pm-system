@@ -2,6 +2,7 @@ import { CAPABILITIES } from '../capabilities.js'
 import { tool, obj, arrayOf, requireCaller } from '../helper.js'
 import { PROFESSIONAL_ROLES, ROLE_LABELS, ROLE_PRESETS } from '../roles.js'
 import { STATUS, acceptanceKindFor, getTaskStore } from '../store.js'
+import { buildScenarioPlan } from '../scenario-plan.js'
 import { startPresetSubagent } from '../subagent-bridge.js'
 
 export const name = 'pm-tools-orchestrator'
@@ -107,6 +108,20 @@ export function apply(ctx) {
             outputs: capability.outputs,
           })),
       }
+    },
+  }))
+
+  register(tool({
+    name: 'pt_scenario_plan',
+    description: '按中文目标只读识别岗位调研应用、字段变更、效果复盘或组合目标，并返回可直接调用 pt_task_create、pt_task_analyze、pt_task_plan 的计划（含 require_business_acceptance=true）。计划复用现有能力 ID，输出业务对象、岗位、能力、依赖、交付与验收；仅引用同项目已完成任务的交付证据 ID 与来源。目标不明确时返回需澄清问题，不强行生成计划。',
+    parameters: obj({
+      project_id: { type: 'string', description: '当前会话所属项目；计划中的创建调用使用该 project_id。' },
+      goal: { type: 'string', description: '中文任务目标；目标不明确时会返回澄清问题。' },
+    }, ['project_id', 'goal']),
+    async execute(args, exec) {
+      const actor = requireCaller(exec, 'orchestrator')
+      const store = await getTaskStore()
+      return buildScenarioPlan(store, args, actor)
     },
   }))
 
