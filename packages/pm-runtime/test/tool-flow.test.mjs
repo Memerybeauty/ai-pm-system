@@ -76,9 +76,15 @@ test('通过工具层走通完整任务协议', async (t) => {
       interrupts.push({ agentId, options })
     },
   }
+  const approvalRequests = []
   const orchestrator = await loadTools(orchestratorTools, undefined, {
     subagents,
-    approval: { request: async () => 'allowed-once' },
+    approval: {
+      async request(payload) {
+        approvalRequests.push(payload)
+        return 'allowed-once'
+      },
+    },
   })
   const role = await loadTools(roleTools, { role: 'product-manager' })
   const quality = await loadTools(qualityTools)
@@ -200,4 +206,74 @@ test('通过工具层走通完整任务协议', async (t) => {
   const canceledTask = await orchestrator.get('pt_task_get').execute({ task_id: created2.task_id }, orchExec2)
   assert.equal(canceledTask.status, 'CANCELLED')
   assert.equal(canceledTask.cancel_approval_id, canceled.approval_id)
+
+  // A business-acceptance task requires an explicit DSH approval even after a PASS review.
+  const orchExec3 = fakeExec('s-orch-tools-business', 'pm-orchestrator')
+  const project3 = await orchestrator.get('pt_project_create').execute({ name: '业务验收项目' }, orchExec3)
+  const created3 = await orchestrator.get('pt_task_create').execute({
+    project_id: project3.project_id,
+    title: '业务验收流程',
+    goal: '验证业务验收审批',
+    acceptance_criteria: [{ id: 'AC-1', text: '结果覆盖需求' }],
+    require_business_acceptance: true,
+  }, orchExec3)
+  assert.equal(created3.require_business_acceptance, true)
+  await orchestrator.get('pt_task_analyze').execute({ task_id: created3.task_id, summary: '分析完成', required_capabilities: ['PM-01'] }, orchExec3)
+  await orchestrator.get('pt_task_plan').execute({
+    task_id: created3.task_id,
+    subtasks: [{
+      subtask_id: 'S-01',
+      task_goal: '完成需求分析报告',
+      primary_role: 'product-manager',
+      required_capabilities: ['PM-01', 'PM-07'],
+      acceptance_criteria: [{ id: 'SC-1', text: '报告覆盖业务目标' }],
+    }],
+  }, orchExec3)
+  const dispatched3 = await orchestrator.get('pt_task_dispatch').execute({ task_id: created3.task_id, subtask_id: 'S-01' }, orchExec3)
+  const pmExec3 = fakeExec(dispatched3.started_subagent_id, 'pm-product-manager', orchExec3.agent.session.id)
+  await role.get('pt_assignment_get').execute({ task_id: created3.task_id, assignment_id: dispatched3.assignment_id }, pmExec3)
+  await role.get('pt_assignment_accept').execute({ task_id: created3.task_id, assignment_id: dispatched3.assignment_id }, pmExec3)
+  await mkdir(dispatched3.output_dir, { recursive: true })
+  const artifact3 = `assignments/${dispatched3.assignment_id}/result.md`
+  await writeFile(path.join(dispatched3.workspace, artifact3), '# 业务验收结果\n', 'utf8')
+  await role.get('pt_assignment_submit').execute({
+    task_id: created3.task_id,
+    assignment_id: dispatched3.assignment_id,
+    status: 'done',
+    summary: '完成',
+    artifacts: [artifact3],
+    evidence_refs: ['ev-1'],
+  }, pmExec3)
+  const submitted3 = await orchestrator.get('pt_task_submit_verification').execute({ task_id: created3.task_id }, orchExec3)
+  const qaExec3 = fakeExec(submitted3.started_subagent_id, 'pm-quality-reviewer', orchExec3.agent.session.id)
+  await quality.get('pt_quality_get').execute({
+    task_id: created3.task_id,
+    verification_id: submitted3.verification_id,
+    review_handoff_id: submitted3.review_handoff_id,
+  }, qaExec3)
+  await verifier.get('pt_verification_submit').execute({
+    task_id: created3.task_id,
+    verification_id: submitted3.verification_id,
+    criteria_results: [{ criterion_id: 'AC-1', result: 'pass', evidence_refs: ['ev-1'] }],
+  }, fakeExec('s-ver-tools-business', 'pm-verifier', qaExec3.agent.session.id))
+  const review3 = await quality.get('pt_quality_review_submit').execute({
+    task_id: created3.task_id,
+    verification_id: submitted3.verification_id,
+    review_handoff_id: submitted3.review_handoff_id,
+    checks: [{ name: '完整性', result: 'pass' }],
+    residual_issues: [],
+  }, qaExec3)
+  assert.equal(review3.final_verdict, 'PASS')
+  assert.equal(review3.acceptance_kind, 'business')
+  const approvalsBefore = approvalRequests.length
+  const completed3 = await orchestrator.get('pt_task_complete').execute({ task_id: created3.task_id }, orchExec3)
+  assert.equal(completed3.completed, true)
+  assert.equal(completed3.acceptance_kind, 'business')
+  assert.equal(approvalRequests.length, approvalsBefore + 1)
+  assert.match(approvalRequests.at(-1).reason, /业务验收/)
+  assert.ok(approvalRequests.at(-1).reason.includes(review3.quality_review_id))
+  const businessTask = await orchestrator.get('pt_task_get').execute({ task_id: created3.task_id }, orchExec3)
+  assert.equal(businessTask.status, 'COMPLETED')
+  assert.equal(businessTask.approvals.at(-1).action, 'pt_task_complete.business_acceptance')
+  assert.equal(businessTask.approvals.at(-1).quality_review_id, review3.quality_review_id)
 })

@@ -29,7 +29,7 @@ async function createProject(store, actor, name = '测试项目') {
   return store.createProject({ name, description: 'store test project' }, actor)
 }
 
-async function createPlannedTask(store, sessionId = 's-orchestrator') {
+async function createPlannedTask(store, sessionId = 's-orchestrator', input = {}) {
   const actor = orchestrator(sessionId)
   const project = await createProject(store, actor)
   const task = await store.createTask({
@@ -37,6 +37,7 @@ async function createPlannedTask(store, sessionId = 's-orchestrator') {
     title: '需求分析任务',
     goal: '完成需求分析并输出可验收的报告',
     acceptance_criteria: [{ id: 'AC-1', text: '交付物覆盖全部业务目标' }],
+    ...input,
   }, actor)
   await store.analyzeTask({ task_id: task.task_id, summary: '分析完成', required_capabilities: ['PM-01'] }, actor)
   await store.planTask({
@@ -758,7 +759,7 @@ test('条件通过需要接受，取消需要用户授权', async (t) => {
   const waiting = await store.completeTask({ task_id: taskId }, actor)
   assert.equal(waiting.completed, false)
   assert.equal(waiting.requires_user_acceptance, true)
-  const accepted = await store.completeTask({ task_id: taskId }, actor, { userAccepted: true })
+  const accepted = await store.completeTask({ task_id: taskId }, actor, { userAccepted: true, quality_review_id: review.quality_review_id })
   assert.equal(accepted.completed, true)
   assert.ok(accepted.approval_id)
   const acceptedTask = await store.getTask(taskId, actor)
@@ -796,6 +797,7 @@ test('用户拒绝条件通过时记录审批并退回返工', async (t) => {
   assert.equal(review.final_verdict, 'CONDITIONAL')
   const rejected = await store.completeTask({ task_id: taskId }, actor, {
     approvalOutcome: 'rejected',
+    quality_review_id: review.quality_review_id,
     approval: { outcome: 'rejected', reason: 'P1 条件通过拒绝测试' },
   })
   assert.equal(rejected.completed, false)
@@ -808,6 +810,210 @@ test('用户拒绝条件通过时记录审批并退回返工', async (t) => {
   assert.equal(task.quality_reviews.at(-1).approval_id, rejected.approval_id)
   assert.equal(task.rework_required, true)
   assert.equal(task.rework_round, 1)
+})
+
+test('业务验收：PASS 等待人工验收，接受后交付并可重载', async (t) => {
+  const { root, workspace, store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-business', { require_business_acceptance: true })
+  assert.equal((await store.getTask(taskId, actor)).require_business_acceptance, true)
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-business'))
+  const submitted = await passVerification(store, taskId, actor, 's-qa-business', 's-ver-business')
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [{ name: '完整性', result: 'pass' }],
+    residual_issues: [],
+  }, submitted.reviewer)
+  assert.equal(review.final_verdict, 'PASS')
+  assert.equal(review.acceptance_kind, 'business')
+  assert.equal(review.requires_business_acceptance, true)
+  assert.equal(review.awaiting_user_acceptance, true)
+
+  const waiting = await store.completeTask({ task_id: taskId }, actor)
+  assert.equal(waiting.completed, false)
+  assert.equal(waiting.requires_user_acceptance, true)
+  assert.equal(waiting.acceptance_kind, 'business')
+
+  const reopened = new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 })
+  const persisted = await reopened.getTask(taskId, actor)
+  assert.equal(persisted.status, STATUS.VERIFYING)
+  assert.equal(persisted.flags.awaiting_user_acceptance, true)
+  assert.equal(persisted.flags.requires_human, false)
+
+  await assert.rejects(
+    reopened.completeTask({ task_id: taskId }, actor, { userAccepted: true }),
+    /质量审核ID/,
+  )
+  const accepted = await reopened.completeTask({ task_id: taskId }, actor, {
+    userAccepted: true,
+    quality_review_id: review.quality_review_id,
+  })
+  assert.equal(accepted.completed, true)
+  assert.equal(accepted.acceptance_kind, 'business')
+  assert.ok(accepted.approval_id)
+
+  const finalTask = await reopened.getTask(taskId, actor)
+  assert.equal(finalTask.status, STATUS.COMPLETED)
+  assert.equal(finalTask.approvals.length, 1)
+  assert.equal(finalTask.approvals[0].action, 'pt_task_complete.business_acceptance')
+  assert.equal(finalTask.approvals[0].quality_review_id, review.quality_review_id)
+  assert.equal(finalTask.approvals[0].acceptance_kind, 'business')
+  assert.equal(finalTask.business_acceptance_approval_id, accepted.approval_id)
+  assert.equal(finalTask.quality_reviews.at(-1).user_accepted, true)
+  assert.equal(finalTask.quality_reviews.at(-1).approval_id, accepted.approval_id)
+  assert.equal(finalTask.delivery.acceptance_kind, 'business')
+  assert.equal(finalTask.delivery.require_business_acceptance, true)
+  assert.ok(finalTask.delivery.artifacts.length > 0)
+  assert.ok(finalTask.delivery.approval_ids.includes(accepted.approval_id))
+
+  const reloaded = new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 })
+  const reloadedTask = await reloaded.getTask(taskId, actor)
+  assert.equal(reloadedTask.status, STATUS.COMPLETED)
+  assert.equal(reloadedTask.delivery_id, accepted.delivery_id)
+  assert.equal(reloadedTask.approvals.at(-1).quality_review_id, review.quality_review_id)
+})
+
+test('业务验收被拒绝后记录审批、退回返工并可重载', async (t) => {
+  const { root, workspace, store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-business-reject', { require_business_acceptance: true })
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-business-reject'))
+  const submitted = await passVerification(store, taskId, actor, 's-qa-business-reject', 's-ver-business-reject')
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, submitted.reviewer)
+  assert.equal(review.final_verdict, 'PASS')
+  const rejected = await store.completeTask({ task_id: taskId }, actor, {
+    approvalOutcome: 'rejected',
+    quality_review_id: review.quality_review_id,
+    approval: { outcome: 'rejected', reason: '业务验收未通过' },
+  })
+  assert.equal(rejected.completed, false)
+  assert.equal(rejected.task_status, STATUS.REWORK)
+  assert.equal(rejected.acceptance_kind, 'business')
+
+  const reopened = new TaskStore({ root, workspaceRoot: workspace, maxReworkRounds: 3 })
+  const task = await reopened.getTask(taskId, actor)
+  assert.equal(task.status, STATUS.REWORK)
+  assert.equal(task.rework_round, 1)
+  assert.equal(task.rework_required, true)
+  assert.equal(task.flags.awaiting_user_acceptance, false)
+  assert.equal(task.conditional_approval_id, null)
+  assert.equal(task.business_acceptance_approval_id, rejected.approval_id)
+  const approval = task.approvals.at(-1)
+  assert.equal(approval.action, 'pt_task_complete.business_acceptance')
+  assert.equal(approval.outcome, 'rejected')
+  assert.equal(approval.quality_review_id, review.quality_review_id)
+  const event = (await reopened.traceTask(taskId, actor)).events.find((item) => item.type === 'task.business_acceptance_rejected')
+  assert.ok(event)
+  assert.equal(event.payload.quality_review_id, review.quality_review_id)
+})
+
+test('业务验收审批绑定当前审核，旧审核ID的过期决定被拒绝', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-business-stale', { require_business_acceptance: true })
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-business-stale-1'))
+  const first = await passVerification(store, taskId, actor, 's-qa-business-stale-1', 's-ver-business-stale-1')
+  const firstReview = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: first.verification_id,
+    review_handoff_id: first.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, first.reviewer)
+  await store.completeTask({ task_id: taskId }, actor, {
+    approvalOutcome: 'rejected',
+    quality_review_id: firstReview.quality_review_id,
+  })
+
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-business-stale-2'))
+  const second = await passVerification(store, taskId, actor, 's-qa-business-stale-2', 's-ver-business-stale-2')
+  const secondReview = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: second.verification_id,
+    review_handoff_id: second.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, second.reviewer)
+  assert.notEqual(firstReview.quality_review_id, secondReview.quality_review_id)
+
+  await assert.rejects(
+    store.completeTask({ task_id: taskId }, actor, {
+      userAccepted: true,
+      quality_review_id: firstReview.quality_review_id,
+    }),
+    /质量审核ID/,
+  )
+  const accepted = await store.completeTask({ task_id: taskId }, actor, {
+    userAccepted: true,
+    quality_review_id: secondReview.quality_review_id,
+  })
+  assert.equal(accepted.completed, true)
+  const task = await store.getTask(taskId, actor)
+  assert.equal(task.status, STATUS.COMPLETED)
+  assert.equal(task.approvals.at(-1).quality_review_id, secondReview.quality_review_id)
+})
+
+test('审批结果矛盾时报错且不写入任务', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-business-contradiction', { require_business_acceptance: true })
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-business-contradiction'))
+  const submitted = await passVerification(store, taskId, actor, 's-qa-business-contradiction', 's-ver-business-contradiction')
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, submitted.reviewer)
+  assert.equal(review.final_verdict, 'PASS')
+  const before = await store.getTask(taskId, actor)
+  const attempts = [
+    { userAccepted: true, approvalOutcome: 'rejected', quality_review_id: review.quality_review_id },
+    { userAccepted: true, quality_review_id: review.quality_review_id, approval: { outcome: 'rejected' } },
+    { userAccepted: true, quality_review_id: review.quality_review_id, approval: { outcome: 'allowed-once' }, approvalOutcome: 'rejected' },
+    { quality_review_id: review.quality_review_id, approval: { outcome: 'allowed-once' } },
+  ]
+  for (const options of attempts) {
+    await assert.rejects(store.completeTask({ task_id: taskId }, actor, options), /审批结果矛盾/)
+  }
+  const after = await store.getTask(taskId, actor)
+  assert.equal(after.status, before.status)
+  assert.equal(after.revision, before.revision)
+  assert.equal(after.approvals.length, 0)
+  assert.equal(after.quality_reviews.at(-1).user_accepted, false)
+  assert.equal(after.flags.awaiting_user_acceptance, true)
+  assert.equal(after.delivery, null)
+})
+
+test('旧任务缺少 require_business_acceptance 时 PASS 直接完成', async (t) => {
+  const { store } = await createStore(t)
+  const { actor, taskId } = await createPlannedTask(store, 's-orch-legacy-business')
+  const stateFile = path.join(store.tasksDir, `${taskId}.json`)
+  const legacy = JSON.parse(await readFile(stateFile, 'utf8'))
+  delete legacy.require_business_acceptance
+  await writeFile(stateFile, JSON.stringify(legacy, null, 2) + '\n', 'utf8')
+  assert.equal('require_business_acceptance' in (await store.getTask(taskId, actor)), false)
+
+  await dispatchAndSubmit(store, taskId, actor, productManager('s-pm-legacy-business'))
+  const submitted = await passVerification(store, taskId, actor, 's-qa-legacy-business', 's-ver-legacy-business')
+  const review = await store.submitQualityReview({
+    task_id: taskId,
+    verification_id: submitted.verification_id,
+    review_handoff_id: submitted.review_handoff_id,
+    checks: [],
+    residual_issues: [],
+  }, submitted.reviewer)
+  assert.equal(review.final_verdict, 'PASS')
+  assert.equal(review.requires_business_acceptance, false)
+  assert.equal(review.awaiting_user_acceptance, false)
+  const done = await store.completeTask({ task_id: taskId }, actor)
+  assert.equal(done.completed, true)
+  assert.equal((await store.getTask(taskId, actor)).approvals.length, 0)
 })
 
 test('任务状态/工作区分离与归属隔离', async (t) => {
@@ -1008,4 +1214,50 @@ test('QA 执行参与记录阻断执行者伪装审核', async (t) => {
     }, masquerade),
     /QA 执行参与者不能审核/,
   )
+})
+
+test('工作台与真实任务服务：重载后退回、复审、交付与预览', async (t) => {
+  const { performTaskAction, buildArtifactPreview, buildTaskDetail } = await import('../../pm-workbench/index.js')
+  const fixture = await createStore(t)
+  let store = fixture.store
+  const { actor, taskId } = await createPlannedTask(store, 's-cross', { require_business_acceptance: true })
+  async function submitRound(n) {
+    await dispatchAndSubmit(store, taskId, actor, productManager('pm-' + n))
+    const evidence = await passVerification(store, taskId, actor, 'qa-' + n, 'verify-' + n)
+    const result = await store.submitQualityReview({
+      task_id: taskId,
+      verification_id: evidence.verification_id,
+      review_handoff_id: evidence.review_handoff_id,
+      checks: [{ name: '内容完整', result: 'pass', evidence: 'result.md' }],
+      residual_issues: [],
+    }, evidence.reviewer)
+    assert.equal(result.final_verdict, 'PASS')
+    assert.equal(result.awaiting_user_acceptance, true)
+    return result.quality_review_id
+  }
+  const first = await submitRound(1)
+  store = new TaskStore({ root: fixture.root, workspaceRoot: fixture.workspace })
+  const act = (decision, id) => performTaskAction(store, {
+    task_id: taskId, decision, quality_review_id: id, reason: '回放 ' + decision,
+  })
+  assert.equal((await buildTaskDetail(store, taskId)).action, 'business')
+  await assert.rejects(act('complete', first))
+  await assert.rejects(store.completeTask({ task_id: taskId }, actor, {
+    quality_review_id: first, approval: {},
+  }), /缺少明确结果/)
+  assert.equal((await store.getTask(taskId, actor)).approvals.length, 0)
+  assert.equal((await act('reject', first)).result.task_status, STATUS.REWORK)
+  await assert.rejects(store.submitVerification({ task_id: taskId }, actor))
+  const second = await submitRound(2)
+  await assert.rejects(act('accept', first))
+  const done = (await act('accept', second)).result
+  assert.equal(done.completed, true)
+  const record = await store.getTask(taskId, actor)
+  assert.ok(record.delivery.approval_ids.includes(done.approval_id))
+  assert.equal(record.delivery.quality_review_id, second)
+  assert.equal(record.approvals.length, 2)
+  assert.equal(record.flags.awaiting_user_acceptance, false)
+  await assert.rejects(act('accept', second))
+  const preview = await buildArtifactPreview(store, taskId, record.delivery.artifacts[0].artifact_id)
+  assert.match(preview.text, /需求分析/)
 })

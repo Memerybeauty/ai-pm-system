@@ -22,6 +22,8 @@ window.__ModuleLoader__.load({
       tabAudit: '审计',
       needDecisionTitle: '需要你的决定',
       needDecisionBody: '质量审核为条件通过，请接受或拒绝后任务才能继续。',
+      needBusinessDecisionTitle: '需要业务验收',
+      needBusinessDecisionBody: '质量审核已通过，但该任务要求人工业务验收后才能交付。',
       passReadyTitle: '质量已通过',
       passReadyBody: '可以完成并生成交付清单。',
       currentProgress: '当前进展',
@@ -55,6 +57,7 @@ window.__ModuleLoader__.load({
       reworkRound: '返工轮次',
       currentRole: '当前岗位',
       pendingConditional: '待用户决定',
+      pendingBusinessAcceptance: '待业务验收',
       passPending: '通过待完成',
       completed: '已完成',
       completionSource: '完成来源',
@@ -69,12 +72,18 @@ window.__ModuleLoader__.load({
       completeTask: '完成并生成交付',
       acceptConditional: '接受条件通过',
       rejectConditional: '拒绝并返工',
+      acceptBusinessAcceptance: '通过业务验收',
+      rejectBusinessAcceptance: '业务验收不通过并返工',
       confirmCompleteTitle: '确认完成任务并生成交付清单？',
       confirmAcceptTitle: '确认接受条件通过？',
       confirmRejectTitle: '确认拒绝条件通过并退回返工？',
+      confirmAcceptBusinessTitle: '确认业务验收通过？',
+      confirmRejectBusinessTitle: '确认业务验收不通过并退回返工？',
       confirmCompleteHint: '任务会进入“已完成”，并按当前产物生成交付清单。',
       confirmAcceptHint: '接受后任务会进入“已完成”并生成交付清单。',
       confirmRejectHint: '拒绝后任务会回到返工，执行岗位需要重新提交结果。',
+      confirmAcceptBusinessHint: '业务验收通过后任务会进入“已完成”并生成交付清单。',
+      confirmRejectBusinessHint: '业务验收不通过后任务会回到返工，执行岗位需要重新提交结果。',
       reason: '说明（可选）',
       reasonPlaceholder: '写给执行/审核记录的简短说明',
       confirm: '确认',
@@ -191,6 +200,7 @@ window.__ModuleLoader__.load({
       event_task_failed: '任务失败',
       event_task_cancelled: '任务取消',
       event_task_conditional_rejected: '条件通过被拒绝',
+      event_task_business_acceptance_rejected: '业务验收被拒绝',
       event_approval_decided: '用户审批',
       event_permission_denied: '权限拒绝',
       event_project_member_added: '增加项目成员',
@@ -212,6 +222,8 @@ window.__ModuleLoader__.load({
       tabAudit: 'Audit',
       needDecisionTitle: 'Needs your decision',
       needDecisionBody: 'Quality is conditional. Accept or reject it before the task can continue.',
+      needBusinessDecisionTitle: 'Business acceptance required',
+      needBusinessDecisionBody: 'Quality passed, but this task requires explicit human business acceptance before delivery.',
       passReadyTitle: 'Quality passed',
       passReadyBody: 'The task can be completed and a delivery manifest generated.',
       currentProgress: 'Current progress',
@@ -245,6 +257,7 @@ window.__ModuleLoader__.load({
       reworkRound: 'Rework round',
       currentRole: 'Current role',
       pendingConditional: 'Needs user decision',
+      pendingBusinessAcceptance: 'Needs business acceptance',
       passPending: 'Passed, awaiting completion',
       completed: 'Completed',
       completionSource: 'Completion source',
@@ -259,12 +272,18 @@ window.__ModuleLoader__.load({
       completeTask: 'Complete and generate delivery',
       acceptConditional: 'Accept conditional pass',
       rejectConditional: 'Reject and rework',
+      acceptBusinessAcceptance: 'Accept deliverable',
+      rejectBusinessAcceptance: 'Return for rework',
       confirmCompleteTitle: 'Complete the task and generate a delivery manifest?',
       confirmAcceptTitle: 'Accept the conditional pass?',
       confirmRejectTitle: 'Reject the conditional pass and return to rework?',
+      confirmAcceptBusinessTitle: 'Accept this deliverable?',
+      confirmRejectBusinessTitle: 'Return this deliverable for rework?',
       confirmCompleteHint: 'The task becomes completed and a delivery manifest is generated from current artifacts.',
       confirmAcceptHint: 'The task becomes completed and a delivery manifest is generated.',
       confirmRejectHint: 'The task returns to rework; the executing role must submit a new result.',
+      confirmAcceptBusinessHint: 'Acceptance completes the task and generates a delivery manifest.',
+      confirmRejectBusinessHint: 'Rejection returns the task to rework; the executing role must submit a new result.',
       reason: 'Note (optional)',
       reasonPlaceholder: 'A short note for the execution/audit record',
       confirm: 'Confirm',
@@ -381,6 +400,7 @@ window.__ModuleLoader__.load({
       event_task_failed: 'Task failed',
       event_task_cancelled: 'Task cancelled',
       event_task_conditional_rejected: 'Conditional pass rejected',
+      event_task_business_acceptance_rejected: 'Business acceptance rejected',
       event_approval_decided: 'Approval decided',
       event_permission_denied: 'Permission denied',
       event_project_member_added: 'Project member added',
@@ -658,7 +678,7 @@ window.__ModuleLoader__.load({
     function eventSummary(event) {
       const payload = event?.payload ?? {}
       if (event?.type === 'permission.denied') return `${payload.tool ?? ''}${payload.reason ? ` · ${payload.reason}` : ''}`.trim()
-      if (event?.type === 'approval.decided' || event?.type === 'task.conditional_rejected') {
+      if (event?.type === 'approval.decided' || event?.type === 'task.conditional_rejected' || event?.type === 'task.business_acceptance_rejected') {
         return [payload.action, payload.outcome, payload.approval_id].filter(Boolean).join(' · ')
       }
       if (event?.type === 'delivery.created') return payload.delivery_id ?? ''
@@ -865,11 +885,16 @@ window.__ModuleLoader__.load({
       const decision = pending.decision
       const review = FindReview(detail.task)
       const residual = review?.residual_issues ?? []
+      const business = detail.task.require_business_acceptance === true && review?.final_verdict === 'PASS'
       const config = decision === 'complete'
         ? { title: t('confirmCompleteTitle'), hint: t('confirmCompleteHint'), tone: 'success', icon: 'checkCircle', confirmTone: 'primary' }
-        : decision === 'accept'
-          ? { title: t('confirmAcceptTitle'), hint: t('confirmAcceptHint'), tone: 'success', icon: 'checkCircle', confirmTone: 'success' }
-          : { title: t('confirmRejectTitle'), hint: t('confirmRejectHint'), tone: 'danger', icon: 'alert', confirmTone: 'danger' }
+        : business
+          ? (decision === 'accept'
+            ? { title: t('confirmAcceptBusinessTitle'), hint: t('confirmAcceptBusinessHint'), tone: 'success', icon: 'checkCircle', confirmTone: 'success' }
+            : { title: t('confirmRejectBusinessTitle'), hint: t('confirmRejectBusinessHint'), tone: 'danger', icon: 'alert', confirmTone: 'danger' })
+          : decision === 'accept'
+            ? { title: t('confirmAcceptTitle'), hint: t('confirmAcceptHint'), tone: 'success', icon: 'checkCircle', confirmTone: 'success' }
+            : { title: t('confirmRejectTitle'), hint: t('confirmRejectHint'), tone: 'danger', icon: 'alert', confirmTone: 'danger' }
       const close = () => { if (!busy) onClose() }
       return h(Dialog, {
         t,
@@ -962,6 +987,7 @@ window.__ModuleLoader__.load({
       h('div', { className: 'pmwb-task-badges' },
         task.qa_verdict ? h(QaBadge, { key: 'qa', t, verdict: task.qa_verdict }) : null,
         task.pending_conditional ? h(Badge, { key: 'pending', tone: 'warn' }, t('pendingConditional')) : null,
+        task.pending_business_acceptance ? h(Badge, { key: 'business', tone: 'warn' }, t('pendingBusinessAcceptance')) : null,
         task.can_complete ? h(Badge, { key: 'pass', tone: 'brand' }, t('passPending')) : null,
         task.delivery_id ? h(Badge, { key: 'delivery', tone: 'good' }, t('completed')) : null))
     }
@@ -1242,6 +1268,15 @@ window.__ModuleLoader__.load({
               h('div', { className: 'pmwb-banner-actions' },
                 h(ActionButton, { tone: 'success', icon: 'check', onClick: () => onAction('accept') }, t('acceptConditional')),
                 h(ActionButton, { tone: 'danger', icon: 'x', onClick: () => onAction('reject') }, t('rejectConditional'))))
+            : detail.action === 'business'
+              ? h('div', { className: 'pmwb-banner pmwb-banner--warn' },
+                h('div', { className: 'pmwb-banner-icon' }, h(Icon, { name: 'alert', size: 16 })),
+                h('div', { className: 'pmwb-banner-body' },
+                  h('div', { className: 'pmwb-banner-title' }, t('needBusinessDecisionTitle')),
+                  h('div', { className: 'pmwb-banner-text' }, t('needBusinessDecisionBody'))),
+                h('div', { className: 'pmwb-banner-actions' },
+                  h(ActionButton, { tone: 'success', icon: 'check', onClick: () => onAction('accept') }, t('acceptBusinessAcceptance')),
+                  h(ActionButton, { tone: 'danger', icon: 'x', onClick: () => onAction('reject') }, t('rejectBusinessAcceptance'))))
             : detail.action === 'complete'
               ? h('div', { className: 'pmwb-banner pmwb-banner--success' },
                 h('div', { className: 'pmwb-banner-icon' }, h(Icon, { name: 'checkCircle', size: 16 })),
@@ -1367,7 +1402,7 @@ window.__ModuleLoader__.load({
         setActionError(null)
         setActionReason('')
         setPreview(null)
-        setPending({ decision })
+        setPending({ decision, quality_review_id: FindReview(detail?.task)?.quality_review_id ?? null })
       }
 
       const confirmAction = async () => {
@@ -1378,7 +1413,12 @@ window.__ModuleLoader__.load({
           await requestJson('api/pm-workbench/task-action', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ task_id: selectedTaskId, decision: pending.decision, reason: actionReason }),
+            body: JSON.stringify({
+              task_id: selectedTaskId,
+              decision: pending.decision,
+              reason: actionReason,
+              ...(pending.quality_review_id ? { quality_review_id: pending.quality_review_id } : {}),
+            }),
           })
           setPending(null)
           setActionReason('')
@@ -1395,7 +1435,7 @@ window.__ModuleLoader__.load({
       const summaryCards = [
         { label: t('summaryProjects'), value: counts.projects ?? 0, icon: 'folder', tone: 'brand' },
         { label: t('summaryTasks'), value: counts.tasks ?? 0, icon: 'list', tone: 'brand' },
-        { label: t('summaryPending'), value: counts.pending_conditional ?? 0, icon: 'alert', tone: 'warn' },
+        { label: t('summaryPending'), value: (counts.pending_conditional ?? 0) + (counts.pending_business_acceptance ?? 0), icon: 'alert', tone: 'warn' },
         { label: t('summaryComplete'), value: counts.can_complete ?? 0, icon: 'checkCircle', tone: 'good' },
         { label: t('summaryDone'), value: counts.completed ?? 0, icon: 'archive', tone: 'good' },
       ]

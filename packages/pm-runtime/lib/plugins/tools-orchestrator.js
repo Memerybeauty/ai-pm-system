@@ -1,7 +1,7 @@
 import { CAPABILITIES } from '../capabilities.js'
 import { tool, obj, arrayOf, requireCaller } from '../helper.js'
 import { PROFESSIONAL_ROLES, ROLE_LABELS, ROLE_PRESETS } from '../roles.js'
-import { STATUS, getTaskStore } from '../store.js'
+import { STATUS, acceptanceKindFor, getTaskStore } from '../store.js'
 import { startPresetSubagent } from '../subagent-bridge.js'
 
 export const name = 'pm-tools-orchestrator'
@@ -177,7 +177,7 @@ export function apply(ctx) {
 
   register(tool({
     name: 'pt_task_create',
-    description: '创建主任务记录（仅岗位统筹）。必须指定当前会话所属项目的 project_id；一个岗位统筹会话只能承载一个主任务。acceptance_criteria 必填。',
+    description: '创建主任务记录（仅岗位统筹）。必须指定当前会话所属项目的 project_id；一个岗位统筹会话只能承载一个主任务。acceptance_criteria 必填。require_business_acceptance 为 true 时，质量审核 PASS 仍需人工业务验收后才能交付。',
     parameters: obj({
       project_id: { type: 'string', description: '必填；必须是当前会话所属项目。' },
       title: { type: 'string' },
@@ -188,6 +188,7 @@ export function apply(ctx) {
       deliverables: arrayOf({ type: 'string' }),
       acceptance_criteria: arrayOf(criteriaItem),
       required_capabilities: arrayOf({ type: 'string' }),
+      require_business_acceptance: { type: 'boolean', description: '可选，默认 false；true 时质量审核 PASS 必须经人工业务验收后才能交付。' },
     }, ['project_id', 'title', 'goal', 'acceptance_criteria']),
     async execute(args, exec) {
       const actor = requireCaller(exec, 'orchestrator')
@@ -199,6 +200,7 @@ export function apply(ctx) {
         workspace: task.workspace,
         delivery_dir: task.delivery_dir,
         acceptance_criteria: task.acceptance_criteria,
+        require_business_acceptance: task.require_business_acceptance === true,
         next: '调用 pt_task_analyze 记录任务分析，再调用 pt_capability_list 与 pt_task_plan 制定子任务计划。',
       }
     },
@@ -333,7 +335,7 @@ export function apply(ctx) {
 
   register(tool({
     name: 'pt_task_complete',
-    description: '在质量审核结论为 PASS，或 CONDITIONAL PASS 并经用户接受后完成任务（仅岗位统筹）。条件通过会触发 DSH 用户审批；用户拒绝时任务退回 REWORK。',
+    description: '完成任务（仅岗位统筹）。质量审核 PASS 可直接完成；任务要求业务验收时，PASS 须经用户明确业务验收后才能交付；CONDITIONAL PASS 须经用户接受。业务验收和条件通过都会触发 DSH 用户审批，拒绝时任务退回 REWORK。审批绑定当前质量审核记录，过期决定会被拒绝。',
     parameters: obj({
       task_id: { type: 'string' },
     }, ['task_id']),
@@ -343,16 +345,20 @@ export function apply(ctx) {
       const store = await getTaskStore()
       const task = await store.getTask(args.task_id, actor)
       const review = task.quality_reviews.find((item) => item.quality_review_id === task.current_quality_review_id)
+      const acceptanceKind = acceptanceKindFor(task, review)
       let outcome
       let reason
-      if (review?.final_verdict === 'CONDITIONAL') {
+      if (acceptanceKind !== null && review.user_accepted !== true) {
         const residual = (review.residual_issues ?? []).join('；')
-        reason = `任务 ${task.task_id} 条件通过：请确认接受遗留问题：${residual || '见质量审核记录'}`
+        reason = acceptanceKind === 'conditional'
+          ? `任务 ${task.task_id} 条件通过（审核 ${review.quality_review_id}）：请确认接受遗留问题：${residual || '见质量审核记录'}`
+          : `任务 ${task.task_id} 质量审核已通过，但需要人工业务验收（审核 ${review.quality_review_id}）：请确认是否通过业务验收。`
         outcome = await askApproval(exec, 'pt_task_complete', reason)
       }
       return store.completeTask(args, actor, {
         userAccepted: outcome === 'allowed-once',
         approvalOutcome: outcome,
+        ...(review ? { quality_review_id: review.quality_review_id } : {}),
         ...(outcome === undefined ? {} : { approval: { outcome, callId: exec.callId, reason } }),
       })
     },

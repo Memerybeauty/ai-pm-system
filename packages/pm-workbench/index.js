@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { getTaskStore } from '../pm-runtime/lib/store.js'
+import { acceptanceKindFor, getTaskStore } from '../pm-runtime/lib/store.js'
 
 export const name = 'pm-workbench'
 export const inject = ['connection']
@@ -43,8 +43,9 @@ function latestAssignment(task) {
 
 function actionState(task, review) {
   if (task.status !== 'VERIFYING' || !review) return 'none'
+  const kind = acceptanceKindFor(task, review)
+  if (kind !== null) return review.user_accepted === true ? 'complete' : kind
   if (review.final_verdict === 'PASS') return 'complete'
-  if (review.final_verdict === 'CONDITIONAL') return 'conditional'
   return 'none'
 }
 
@@ -53,6 +54,7 @@ function summarizeTask(task, projectById) {
   const review = reviewOf(task)
   const verification = verificationOf(task)
   const assignment = latestAssignment(task)
+  const action = actionState(task, review)
   return {
     task_id: task.task_id,
     project_id: task.project_id ?? null,
@@ -64,9 +66,12 @@ function summarizeTask(task, projectById) {
     rework_round: task.rework_round ?? 0,
     verifier_verdict: verification?.verifier_verdict ?? null,
     qa_verdict: review?.final_verdict ?? null,
-    pending_conditional: task.status === 'VERIFYING' && review?.final_verdict === 'CONDITIONAL',
-    can_complete: task.status === 'VERIFYING' && review?.final_verdict === 'PASS',
-    action: actionState(task, review),
+    acceptance_kind: acceptanceKindFor(task, review),
+    require_business_acceptance: task.require_business_acceptance === true,
+    pending_conditional: action === 'conditional',
+    pending_business_acceptance: action === 'business',
+    can_complete: action === 'complete',
+    action,
     current_role: assignment?.to_role ?? null,
     current_assignment_status: assignment?.status ?? null,
     delivery_id: task.delivery_id ?? null,
@@ -101,6 +106,7 @@ export function summarizeOverview(snapshot, eventChain) {
     active: tasks.filter((task) => !['COMPLETED', 'FAILED', 'CANCELLED'].includes(task.status)).length,
     verifying: tasks.filter((task) => task.status === 'VERIFYING').length,
     pending_conditional: tasks.filter((task) => task.pending_conditional).length,
+    pending_business_acceptance: tasks.filter((task) => task.pending_business_acceptance).length,
     can_complete: tasks.filter((task) => task.can_complete).length,
     completed: tasks.filter((task) => task.status === 'COMPLETED').length,
     failed: tasks.filter((task) => task.status === 'FAILED').length,
@@ -126,12 +132,16 @@ export async function buildTaskDetail(store, taskId) {
   const { task } = await store.operatorTask(taskId)
   const audit = await store.auditTask({ task_id: taskId }, actorForTask(task))
   const review = reviewOf(task)
+  const action = actionState(task, review)
   return {
     generated_at: new Date().toISOString(),
     ...audit,
-    action: actionState(task, review),
-    can_complete: task.status === 'VERIFYING' && review?.final_verdict === 'PASS',
-    pending_conditional: task.status === 'VERIFYING' && review?.final_verdict === 'CONDITIONAL',
+    action,
+    can_complete: action === 'complete',
+    pending_conditional: action === 'conditional',
+    pending_business_acceptance: action === 'business',
+    require_business_acceptance: task.require_business_acceptance === true,
+    acceptance_kind: acceptanceKindFor(task, review),
   }
 }
 
@@ -209,34 +219,47 @@ export async function performTaskAction(store, input) {
   const { task } = await store.operatorTask(input.task_id)
   const review = reviewOf(task)
   const actor = actorForTask(task)
+  const acceptanceKind = acceptanceKindFor(task, review)
   const reason = typeof input.reason === 'string' && input.reason.trim() !== '' ? input.reason.trim() : ''
   if (decision === 'complete') {
     if (task.status !== 'VERIFYING' || review?.final_verdict !== 'PASS') {
       throw new Error('只有质量审核 PASS 的验证中任务可以从工作台完成')
     }
+    if (acceptanceKind === 'business' && review?.user_accepted !== true) {
+      throw new Error('该任务需要人工业务验收，不能直接完成')
+    }
     const result = await store.completeTask({ task_id: task.task_id }, actor, { source: 'workbench' })
+    if (result?.completed !== true) throw new Error('任务尚未满足交付条件')
     return { ok: true, task_id: task.task_id, decision, result }
   }
-  if (task.status !== 'VERIFYING' || review?.final_verdict !== 'CONDITIONAL') {
-    throw new Error('只有条件通过（CONDITIONAL）任务可以接受或拒绝')
+  if (task.status !== 'VERIFYING' || acceptanceKind === null || review?.user_accepted === true) {
+    throw new Error('只有待业务验收或条件通过任务可以接受或拒绝')
+  }
+  if (input.quality_review_id !== review.quality_review_id) {
+    throw new Error('审批必须绑定当前质量审核ID，请刷新后重新确认')
   }
   const accepted = decision === 'accept'
+  const defaultReason = acceptanceKind === 'business'
+    ? (accepted ? '工作台用户接受业务验收' : '工作台用户拒绝业务验收')
+    : (accepted ? '工作台用户接受条件通过' : '工作台用户拒绝条件通过')
   const result = await store.completeTask({ task_id: task.task_id }, actor, accepted ? {
     userAccepted: true,
     source: 'workbench',
+    quality_review_id: input.quality_review_id,
     approval: {
       outcome: 'allowed-once',
       callId: 'workbench',
-      reason: reason || '工作台用户接受条件通过',
+      reason: reason || defaultReason,
       source: 'workbench',
     },
   } : {
     approvalOutcome: 'rejected',
     source: 'workbench',
+    quality_review_id: input.quality_review_id,
     approval: {
       outcome: 'rejected',
       callId: 'workbench',
-      reason: reason || '工作台用户拒绝条件通过',
+      reason: reason || defaultReason,
       source: 'workbench',
     },
   })
