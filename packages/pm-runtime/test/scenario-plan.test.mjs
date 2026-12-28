@@ -331,6 +331,19 @@ test('场景计划对五个中文反例生成或不生成相应计划', async (t
   assert.equal(conflict.plan, null)
 })
 
+test('裸调研目标需要澄清且不生成计划', async (t) => {
+  const { store } = await createStore(t)
+  const actor = orchestrator('s-orch-scenario-bare-research')
+  const project = await store.createProject({ name: '裸调研澄清项目' }, actor)
+  for (const goal of ['想调研一下', '调研一下', '我要调研天气', '调研一下采购价格']) {
+    assert.equal(classifyScenario(goal).needsClarification, true)
+    const result = await buildScenarioPlan(store, { project_id: project.project_id, goal }, actor)
+    assert.equal(result.needs_clarification, true)
+    assert.equal(result.scenario, null)
+    assert.equal(result.plan, null)
+  }
+})
+
 test('岗位调研原句与语序变体保持调研范围、不派开发、不误判效果复盘', async (t) => {
   const goals = [
     '我要调研公司各岗位的 AI 应用情况，要求每个人在20分钟内完成，最终形成可分析的调研结果。',
