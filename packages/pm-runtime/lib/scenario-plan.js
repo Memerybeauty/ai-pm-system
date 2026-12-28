@@ -58,6 +58,10 @@ const SCENARIO_DEFINITIONS = Object.freeze([
       },
       {
         kind: 'research',
+        regex: /调研(?!应用|效果|前后|报告|问卷|方案|计划|任务|成本|提交率)/,
+      },
+      {
+        kind: 'research',
         regex: /^(?:只|仅)?(?:做|开展|进行|完成|组织|实施|执行)?(?:一份|一个|一次|一套)?(?:岗位)?调研$/,
       },
       {

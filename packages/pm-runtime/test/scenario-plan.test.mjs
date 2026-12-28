@@ -331,6 +331,32 @@ test('场景计划对五个中文反例生成或不生成相应计划', async (t
   assert.equal(conflict.plan, null)
 })
 
+test('岗位调研原句与语序变体保持调研范围、不派开发、不误判效果复盘', async (t) => {
+  const goals = [
+    '我要调研公司各岗位的 AI 应用情况，要求每个人在20分钟内完成，最终形成可分析的调研结果。',
+    '最终形成可分析的调研结果，调研公司各岗位的 AI 应用情况，要求每个人在20分钟内完成。',
+    '公司各岗位的 AI 应用情况需要调研，要求每个人在20分钟内完成，最终形成可分析的调研结果。',
+    '调研公司各岗位的 AI 应用情况，最终形成可分析的调研结果，要求每个人在20分钟内完成。',
+  ]
+  for (const goal of goals) {
+    const classified = classifyScenario(goal)
+    assert.equal(classified.needsClarification, false)
+    assert.deepEqual(classified.matches.map((item) => item.id), ['job-survey-app'])
+    assert.equal(classified.job.researchOnly, true)
+    assert.equal(classified.job.development, false)
+  }
+  const { store } = await createStore(t)
+  const actor = orchestrator('s-orch-scenario-original')
+  const project = await store.createProject({ name: '原始岗位调研项目' }, actor)
+  const result = await buildScenarioPlan(store, { project_id: project.project_id, goal: goals[0] }, actor)
+  assert.equal(result.scenario, '岗位调研应用')
+  assert.deepEqual(result.scenarios.map((item) => item.id), ['job-survey-app'])
+  assert.equal(result.implementation_scope.status, 'pending_confirmation')
+  assert.ok(!result.roles.includes('developer'))
+  assert.ok(!result.plan.pt_task_plan.subtasks.some((subtask) => subtask.primary_role === 'developer'))
+  assert.equal(result.plan.pt_task_create.require_business_acceptance, true)
+})
+
 test('隔离协议回放：调研应用依赖顺序、五次岗位交接、人工决定前禁止交付', async (t) => {
   const { ROLE_PRESETS } = await import('../lib/roles.js')
   const { store } = await createStore(t)
