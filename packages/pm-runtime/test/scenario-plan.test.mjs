@@ -212,6 +212,29 @@ test('场景计划识别组合目标并合并能力、岗位、依赖与验收',
   const byId = new Map(subtasks.map((item) => [item.subtask_id, item]))
   assert.ok(byId.get('FIELD-01').dependencies.includes('SURVEY-05'))
   assert.ok(byId.get('REVIEW-01').dependencies.includes('FIELD-05'))
+  const { task_id } = await store.createTask(result.plan.pt_task_create, actor)
+  await store.analyzeTask({ ...result.plan.pt_task_analyze, task_id }, actor)
+  await assert.doesNotReject(store.planTask({ ...result.plan.pt_task_plan, task_id }, actor))
+})
+
+test('场景计划保留真实组合且不产生循环前置条件', async (t) => {
+  const { store } = await createStore(t)
+  const actor = orchestrator('s-orch-scenario-mixed')
+  const project = await store.createProject({ name: '组合前置项目' }, actor)
+  const result = await buildScenarioPlan(store, {
+    project_id: project.project_id,
+    goal: '做岗位调研，并复盘效果',
+  }, actor)
+  assert.equal(result.scenario_id, 'combined')
+  assert.deepEqual(result.scenarios.map((item) => item.id), ['job-survey-app', 'effect-review'])
+  assert.equal(result.implementation_scope.status, 'pending_confirmation')
+  const ids = new Set(result.plan.pt_task_plan.subtasks.map((item) => item.subtask_id))
+  for (const subtask of result.plan.pt_task_plan.subtasks) {
+    for (const dependency of subtask.dependencies) assert.ok(ids.has(dependency))
+  }
+  const { task_id } = await store.createTask(result.plan.pt_task_create, actor)
+  await store.analyzeTask({ ...result.plan.pt_task_analyze, task_id }, actor)
+  await assert.doesNotReject(store.planTask({ ...result.plan.pt_task_plan, task_id }, actor))
 })
 
 test('场景计划在目标不明确时返回澄清而不生成计划', async (t) => {
@@ -226,9 +249,135 @@ test('场景计划在目标不明确时返回澄清而不生成计划', async (t
   assert.ok(result.clarification_questions.length > 0)
   assert.deepEqual(result.capabilities, [])
   assert.deepEqual(result.evidence_refs, [])
-  for (const goal of ['字段', '调研', '效果']) {
+  for (const goal of ['字段', '效果']) {
     const ambiguous = await buildScenarioPlan(store, { project_id: project.project_id, goal }, actor)
     assert.equal(ambiguous.needs_clarification, true)
     assert.equal(ambiguous.plan, null)
   }
+})
+
+test('场景计划按分句处理否定与仅限，不因背景应用误派开发', () => {
+  assert.deepEqual(classifyScenario('调研应用不需要变更字段，只复盘提交率').matches.map((item) => item.id), ['effect-review'])
+  assert.deepEqual(classifyScenario('岗位调研应用不需要变更字段，只复盘提交率').matches.map((item) => item.id), ['effect-review'])
+  const research = classifyScenario('做一份岗位调研，不做效果复盘')
+  assert.deepEqual(research.matches.map((item) => item.id), ['job-survey-app'])
+  assert.equal(research.job.researchOnly, true)
+  assert.equal(classifyScenario('不再开发调研应用').needsClarification, true)
+  assert.deepEqual(classifyScenario('把部门字段改成选填').matches.map((item) => item.id), ['field-change'])
+  assert.deepEqual(classifyScenario('对比调研前后的节省时间和维护成本').matches.map((item) => item.id), ['effect-review'])
+  assert.deepEqual(classifyScenario('不做效果复盘，只做岗位调研').matches.map((item) => item.id), ['job-survey-app'])
+  assert.deepEqual(classifyScenario('只调研').matches.map((item) => item.id), ['job-survey-app'])
+  assert.equal(classifyScenario('只调研').job.researchOnly, true)
+  assert.equal(classifyScenario('优化接口性能，降低时间成本').needsClarification, true)
+  assert.equal(classifyScenario('复盘项目进度').needsClarification, true)
+  assert.deepEqual(
+    classifyScenario('开发岗位调研应用，并做字段变更和效果复盘').matches.map((item) => item.id),
+    ['job-survey-app', 'field-change', 'effect-review'],
+  )
+})
+
+test('场景计划在否定与仅限冲突时澄清', () => {
+  const conflict = classifyScenario('不做效果复盘，只复盘提交率')
+  assert.equal(conflict.needsClarification, true)
+  assert.equal(conflict.clarificationReason, 'conflict')
+  const conflict2 = classifyScenario('开发调研应用，但不再开发调研应用')
+  assert.equal(conflict2.needsClarification, true)
+  assert.equal(conflict2.clarificationReason, 'conflict')
+})
+
+test('场景计划对五个中文反例生成或不生成相应计划', async (t) => {
+  const { store } = await createStore(t)
+  const actor = orchestrator('s-orch-scenario-negation')
+  const project = await store.createProject({ name: '否定范围项目' }, actor)
+  const effectOnly = await buildScenarioPlan(store, {
+    project_id: project.project_id,
+    goal: '调研应用不需要变更字段，只复盘提交率',
+  }, actor)
+  assert.equal(effectOnly.scenario, '效果复盘')
+  assert.deepEqual(effectOnly.scenarios.map((item) => item.id), ['effect-review'])
+
+  const researchOnly = await buildScenarioPlan(store, {
+    project_id: project.project_id,
+    goal: '做一份岗位调研，不做效果复盘',
+  }, actor)
+  assert.equal(researchOnly.scenario, '岗位调研应用')
+  assert.equal(researchOnly.implementation_scope.status, 'pending_confirmation')
+  assert.ok(researchOnly.implementation_scope.deferred_subtasks.includes('SURVEY-04'))
+  assert.ok(!researchOnly.roles.includes('developer'))
+  assert.ok(!researchOnly.capabilities.includes('DEV-01'))
+  assert.ok(!researchOnly.plan.pt_task_plan.subtasks.some((subtask) => subtask.primary_role === 'developer'))
+  assert.equal(researchOnly.plan.pt_task_plan.subtasks.length, 3)
+  assert.ok(researchOnly.plan.pt_task_analyze.open_questions.some((question) => question.includes('待业务负责人确认')))
+  assert.match(researchOnly.plan.pt_task_create.constraints.join(' '), /待业务负责人确认/)
+
+  const noPlan = await buildScenarioPlan(store, { project_id: project.project_id, goal: '不再开发调研应用' }, actor)
+  assert.equal(noPlan.needs_clarification, true)
+  assert.equal(noPlan.plan, null)
+
+  const fieldChange = await buildScenarioPlan(store, { project_id: project.project_id, goal: '把部门字段改成选填' }, actor)
+  assert.equal(fieldChange.scenario, '字段变更')
+  const effectReview = await buildScenarioPlan(store, {
+    project_id: project.project_id,
+    goal: '对比调研前后的节省时间和维护成本',
+  }, actor)
+  assert.equal(effectReview.scenario, '效果复盘')
+
+  const conflict = await buildScenarioPlan(store, {
+    project_id: project.project_id,
+    goal: '不做效果复盘，只复盘提交率',
+  }, actor)
+  assert.equal(conflict.needs_clarification, true)
+  assert.equal(conflict.clarification_reason, 'conflict')
+  assert.equal(conflict.plan, null)
+})
+
+test('隔离协议回放：调研应用依赖顺序、五次岗位交接、人工决定前禁止交付', async (t) => {
+  const { ROLE_PRESETS } = await import('../lib/roles.js')
+  const { store } = await createStore(t)
+  const owner = orchestrator('survey-replay')
+  const { project_id } = await store.createProject({ name: '合成样本' }, owner)
+  const { plan } = await buildScenarioPlan(store, {
+    project_id, goal: '开发岗位调研应用，复用现有系统，免登录填报，可导出，目标20分钟内完成',
+  }, owner)
+  const { task_id } = await store.createTask(plan.pt_task_create, owner)
+  await store.analyzeTask({ ...plan.pt_task_analyze, task_id }, owner)
+  await store.planTask({ ...plan.pt_task_plan, task_id }, owner)
+  const steps = plan.pt_task_plan.subtasks
+  assert.equal(steps.length, 5)
+  await assert.rejects(store.dispatchSubtask({ task_id, subtask_id: steps.at(-1).subtask_id }, owner), /前置任务未完成/)
+  const refs = []
+  for (const step of steps) {
+    const job = await store.dispatchSubtask({ task_id, subtask_id: step.subtask_id }, owner)
+    const { assignment_id } = job
+    const worker = {
+      role: step.primary_role, preset: ROLE_PRESETS[step.primary_role], sessionId: step.subtask_id,
+      parentSessionId: owner.sessionId, ancestors: [owner.sessionId],
+    }
+    assert.equal(job.target_preset, worker.preset)
+    await store.recordDispatchChild({ task_id, assignment_id, child_session_id: worker.sessionId }, owner)
+    await store.acceptAssignment({ task_id, assignment_id }, worker)
+    await mkdir(job.output_dir, { recursive: true })
+    const ref = 'assignments/' + assignment_id + '/replay.md'
+    await writeFile(path.join(job.workspace, ref), '合成交接样本，仅验证任务协议。' + step.task_goal)
+    refs.push(ref)
+    await store.submitResult({
+      task_id, assignment_id, status: 'done', summary: '协议测试样本', artifacts: [ref], evidence_refs: [ref],
+    }, worker)
+  }
+  const { verification_id, review_handoff_id } = await store.submitVerification({ task_id }, owner)
+  const reviewer = qualityReviewer('independent-review', owner.sessionId)
+  await store.recordReviewerSession({ task_id, verification_id, review_handoff_id, reviewer_session_id: reviewer.sessionId }, owner)
+  // 测试替身仅用于验证状态机，不能据此作出业务效果结论。
+  await store.submitVerifierResults({
+    task_id, verification_id,
+    criteria_results: plan.pt_task_create.acceptance_criteria.map(({ id }) => ({
+      criterion_id: id, result: 'pass', evidence_refs: refs,
+    })),
+  }, verifier('independent-verifier', reviewer.sessionId, owner.sessionId))
+  const review = await store.submitQualityReview({ task_id, verification_id, review_handoff_id, checks: [], residual_issues: [] }, reviewer)
+  assert.equal(review.awaiting_user_acceptance, true)
+  assert.equal((await store.completeTask({ task_id }, owner)).completed, false)
+  const task = await store.getTask(task_id, owner)
+  assert.equal(task.status, 'VERIFYING')
+  assert.equal(task.delivery_id, null)
 })

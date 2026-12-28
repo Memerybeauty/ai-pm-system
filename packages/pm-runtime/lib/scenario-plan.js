@@ -20,23 +20,57 @@ const CLARIFICATION_QUESTIONS = Object.freeze([
   '请说明目标是要建设岗位调研应用、变更字段规则，还是复盘调研效果？',
   '请补充目标岗位或业务范围、关键字段或统计口径，以及期望交付物。',
   '若目标包含多个场景，请说明先后依赖和需要业务负责人确认的节点。',
+  '如果目标是在否定某项工作，请说明希望改为执行什么。',
 ])
+
+const CONFLICT_QUESTIONS = Object.freeze([
+  '目标中存在互相否定、仅限范围冲突或无法判断优先级的场景要求，请确认要执行哪些场景以及各自范围。',
+  ...CLARIFICATION_QUESTIONS,
+])
+
+const NEGATION_PATTERN = /(?:不再|不要|不需要|无须|无需|不用|不做|不开发|不进行|不参与|不纳入|不包含|不采用|不考虑|不要求|未(?!来)|暂不|禁止|停止|取消|避免|不(?!仅|但|只|光|得|同|管|论))/g
+const ONLY_PATTERN = /(?<!不)(?:只(?!是|有|要|能|会|管)|仅(?!是|有|能|会))/g
 
 const SCENARIO_DEFINITIONS = Object.freeze([
   {
     id: 'job-survey-app',
     name: '岗位调研应用',
-    matches: (goal) => [
-      /岗位调研/,
-      /调研.{0,12}(?:应用|工具|系统|平台|页面|表单|问卷|填报|小程序)/,
-      /(?:应用|工具|系统|平台|页面|表单|问卷|填报|小程序).{0,12}调研/,
-    ].some((pattern) => pattern.test(goal)),
+    patterns: [
+      {
+        kind: 'development',
+        regex: /(?:开发|建设|搭建|实现|上线|部署|改造|重构|新建|打造|研发|制作|做)(?:一份|一个|一套)?(?:岗位)?调研(?:应用|工具|系统|平台|页面|小程序)/,
+      },
+      {
+        kind: 'development',
+        regex: /(?:岗位)?调研(?:应用|工具|系统|平台|页面|小程序)(?:需要|要|需)?(?:开发|建设|搭建|实现|上线|部署|改造|重构|新建|打造|研发)/,
+      },
+      {
+        kind: 'research',
+        regex: /(?:做|开展|进行|完成|组织|实施|执行|准备|编写|设计|输出|梳理|分析|识别|了解|访谈|研究)(?:一份|一个|一次|一套)?(?:岗位)?调研(?:报告|问卷|方案|计划|任务)/,
+      },
+      {
+        kind: 'research',
+        regex: /(?:做|开展|进行|完成|组织|实施|执行|准备|编写|设计|输出|梳理|分析|识别|了解|访谈|研究)(?:一份|一个|一次|一套)?岗位调研/,
+      },
+      {
+        kind: 'research',
+        regex: /(?:做|开展|进行|完成|组织|实施|执行|准备|编写|设计|输出|梳理|分析|识别|了解|访谈|研究)(?:一份|一个|一次|一套)?调研(?!应用|效果|前后|报告|问卷|方案|计划|任务|成本|提交率)/,
+      },
+      {
+        kind: 'research',
+        regex: /^(?:只|仅)?(?:做|开展|进行|完成|组织|实施|执行)?(?:一份|一个|一次|一套)?(?:岗位)?调研$/,
+      },
+      {
+        kind: 'research',
+        regex: /(?:岗位调研|调研)(?:报告|问卷|方案|计划|任务)/,
+      },
+    ],
     business_objects: ['岗位', '调研问卷', '填报记录', '字段', '导出文件', '业务验收决定'],
     deliverables: ['需求分析报告', '技术方案与可行性结论', '岗位调研应用 PRD', '应用实现与部署说明', '测试与验收报告'],
     acceptance_criteria: criteria('AC-SURVEY', [
       '明确目标岗位、调研问卷、必填字段、导出范围和访问边界，并有来源记录。',
       '正常填报、异常输入、导出与权限限制均有可验证证据。',
-      '试填、测试、质量审核与人工业务验收记录完整可追溯，业务验收通过后方可交付。',
+      '试填和测试记录可追溯，列明业务待确认项及其证据，供审核后人工验收。',
     ]),
     constraints: [
       '免登录填报不推导出匿名导出权限。',
@@ -47,6 +81,16 @@ const SCENARIO_DEFINITIONS = Object.freeze([
       '必填字段、允许导出范围和访问权限如何界定？',
       '计时起止与统计口径是什么？',
     ],
+    researchScope: {
+      subtaskIds: ['SURVEY-01', 'SURVEY-02', 'SURVEY-03'],
+      deliverables: ['需求分析报告', '技术方案与可行性结论', '岗位调研应用 PRD'],
+      acceptance_criteria: criteria('AC-SURVEY-RESEARCH', [
+        '明确目标岗位、调研问卷、必填字段、导出范围和访问权限的调研结论，并有来源记录。',
+        '调研结论列明实施范围待确认项，不越界承诺开发、部署或上线。',
+      ]),
+      constraint: '目标未明确开发调研应用的意图；是否开发、部署和上线调研应用待业务负责人确认。',
+      openQuestion: '是否开发岗位调研应用？实施范围（页面、填报、导出、权限、上线）待业务负责人确认。',
+    },
     subtasks: [
       {
         subtask_id: 'SURVEY-01',
@@ -98,16 +142,22 @@ const SCENARIO_DEFINITIONS = Object.freeze([
   {
     id: 'field-change',
     name: '字段变更',
-    matches: (goal) => [
-      /字段.{0,20}(?:变更|修改|新增|删除|调整|改名|兼容|必填|校验)/,
-      /(?:变更|修改|新增|删除|调整|改名).{0,20}字段/,
-    ].some((pattern) => pattern.test(goal)),
+    patterns: [
+      {
+        kind: 'match',
+        regex: /字段.{0,20}(?:变更|修改|新增|删除|调整|改名|改成|改为|调成|设为|设置为|选填|必填|校验|兼容)/,
+      },
+      {
+        kind: 'match',
+        regex: /(?:变更|修改|新增|删除|调整|改名|改成|改为|调成|设为|设置为).{0,20}字段/,
+      },
+    ],
     business_objects: ['字段', '字段规则', '历史填报记录', '导出文件', '版本兼容记录', '业务验收决定'],
     deliverables: ['字段变更影响分析', '兼容技术方案', '字段与规则 PRD 更新', '变更实现与回归测试报告', '验收报告'],
     acceptance_criteria: criteria('AC-FIELD', [
       '明确变更字段、适用版本、必填或校验规则，以及对历史记录和导出的影响。',
       '正常、异常和排除场景均有测试与回归证据，并保留新旧版本兼容记录。',
-      '受影响的交付在重新确认后更新，人工业务验收通过后方可交付。',
+      '有变更范围确认记录，受影响的交付已更新，并列明待验收版本。',
     ]),
     constraints: [
       '字段删除或规则调整必须暂停并重新确认受影响的交付。',
@@ -169,18 +219,23 @@ const SCENARIO_DEFINITIONS = Object.freeze([
   {
     id: 'effect-review',
     name: '效果复盘',
-    matches: (goal) => [
-      /复盘/,
-      /ROI/i,
-      /效果.{0,12}(?:评估|分析|提升|验收|采纳|成本|时长)/,
-      /(?:评估|分析|提升|验收|采纳|成本|时长).{0,12}效果/,
-    ].some((pattern) => pattern.test(goal)),
+    patterns: [
+      { kind: 'match', regex: /(?:效果|调研|采纳|提交|成本|时长).{0,12}复盘|复盘.{0,12}(?:效果|调研|采纳|提交|成本|时长|ROI)/ },
+      { kind: 'match', regex: /ROI/i },
+      { kind: 'match', regex: /效果.{0,12}(?:评估|分析|提升|验收|采纳|成本|时长|对比|变化|下降|增长|节省)/ },
+      { kind: 'match', regex: /(?:评估|分析|提升|验收|采纳|成本|时长|对比|变化|下降|增长|节省).{0,12}效果/ },
+      { kind: 'match', regex: /(?:调研|效果).{0,12}前后.{0,10}(?:对比|比较|变化|差异)/ },
+      { kind: 'match', regex: /(?:对比|比较).{0,20}(?:调研|效果).{0,12}前后/ },
+      { kind: 'match', regex: /(?:调研|效果|采纳|提交).{0,20}(?:节省|节约|降低|减少|下降).{0,20}(?:时间|成本|人力|费用|维护)/ },
+      { kind: 'match', regex: /(?:节省|节约|降低|减少|下降).{0,20}(?:时间|成本|人力|费用|维护).{0,20}(?:调研|效果|采纳|提交)/ },
+      { kind: 'match', regex: /(?:提交率|采纳率|完成率|通过率).{0,12}(?:变化|提升|下降|对比|复盘|分析|基线|目标)/ },
+    ],
     business_objects: ['调研运行记录', '采纳记录', '成本与时长数据', '统计口径与基线', '效果报告', '业务决定'],
-    deliverables: ['复盘指标与口径说明', '效果数据表', '效果复盘报告', '业务验收决定'],
+    deliverables: ['复盘指标与口径说明', '效果数据表', '效果复盘报告', '待业务决策事项'],
     acceptance_criteria: criteria('AC-REVIEW', [
       '明确复盘范围、基线、统计口径和数据来源，缺失数据不得估算为提升。',
       '实测时长、成本、采纳与提交效果数据有可追溯证据。',
-      '效果结论、遗留问题和后续建议经独立复核并由人工业务验收决定。',
+      '效果结论、遗留问题和后续建议具备复核证据，明确需业务负责人决定的事项。',
     ]),
     constraints: [
       '只有演示数据时不得宣称上线效果或 ROI。',
@@ -223,16 +278,135 @@ const SCENARIO_DEFINITIONS = Object.freeze([
   },
 ])
 
-function scenarioDefinitionsFor(goal) {
-  return SCENARIO_DEFINITIONS.filter((scenario) => scenario.matches(goal))
+function findAll(text, regex) {
+  const flags = regex.flags.includes('g') ? regex.flags : `${regex.flags}g`
+  const global = new RegExp(regex.source, flags)
+  const found = []
+  let match
+  while ((match = global.exec(text)) !== null) {
+    found.push({ start: match.index, end: match.index + match[0].length })
+    if (match[0].length === 0) global.lastIndex += 1
+  }
+  return found
+}
+
+function splitClauses(goal) {
+  return goal
+    .split(/[，,。；;！!？?\n:：、]+/)
+    .flatMap((part) => part.split(/(?:但是|不过|而是|并且|同时|以及|然后|随后|但|却|反而|并(?=做|开发|进行|完成|复盘|开展|建设|实现|变更|修改|新增|删除|调整))/))
+    .map((part) => part.trim())
+    .filter(Boolean)
+}
+
+function emptyClassification(reason) {
+  return {
+    needsClarification: true,
+    matches: [],
+    job: { research: false, development: false, researchOnly: false },
+    clarificationReason: reason,
+  }
 }
 
 export function classifyScenario(goal) {
   const text = typeof goal === 'string' ? goal.trim() : ''
-  if (text.length === 0) return { needsClarification: true, matches: [] }
-  const matches = scenarioDefinitionsFor(text)
-  if (matches.length === 0) return { needsClarification: true, matches: [] }
-  return { needsClarification: false, matches }
+  if (text.length === 0) return emptyClassification('unclear')
+  const normalized = text.replace(/[。.!！?？]+$/u, '').trim()
+  if (normalized === '岗位调研应用') {
+    return {
+      needsClarification: false,
+      matches: [SCENARIO_DEFINITIONS[0]],
+      job: { research: false, development: true, researchOnly: false },
+      clarificationReason: null,
+    }
+  }
+
+  const allMatches = []
+  let anyOnly = false
+  for (const clause of splitClauses(text)) {
+    const markers = [
+      ...findAll(clause, NEGATION_PATTERN).map((item) => ({ index: item.start, type: 'negation' })),
+      ...findAll(clause, ONLY_PATTERN).map((item) => ({ index: item.start, type: 'only' })),
+    ].sort((a, b) => a.index - b.index || (a.type === 'negation' ? -1 : 1))
+    if (markers.some((marker) => marker.type === 'only')) anyOnly = true
+    for (const scenario of SCENARIO_DEFINITIONS) {
+      for (const pattern of scenario.patterns) {
+        for (const location of findAll(clause, pattern.regex)) {
+          let negated = false
+          let only = false
+          for (const marker of markers) {
+            if (marker.index >= location.end) break
+            if (marker.type === 'negation') {
+              negated = true
+              only = false
+            } else {
+              negated = false
+              only = true
+            }
+          }
+          allMatches.push({
+            scenarioId: scenario.id,
+            kind: pattern.kind,
+            negated,
+            only,
+            start: location.start,
+          })
+        }
+      }
+    }
+  }
+
+  const seen = new Set()
+  const matchesList = allMatches.filter((item) => {
+    const key = `${item.scenarioId}|${item.kind}|${item.negated}|${item.only}|${item.start}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  const positive = matchesList.filter((item) => !item.negated && (!anyOnly || item.only))
+  const outside = anyOnly ? matchesList.filter((item) => !item.negated && !item.only) : []
+  const positiveKeys = new Set(positive.map((item) => `${item.scenarioId}|${item.kind}`))
+  const negativeKeys = new Set(matchesList.filter((item) => item.negated).map((item) => `${item.scenarioId}|${item.kind}`))
+  let conflict = outside.some((item) => !positiveKeys.has(`${item.scenarioId}|${item.kind}`))
+  if (positiveKeys.has('field-change|match') && negativeKeys.has('field-change|match')) conflict = true
+  if (positiveKeys.has('effect-review|match') && negativeKeys.has('effect-review|match')) conflict = true
+  const positiveDevelopment = positiveKeys.has('job-survey-app|development')
+  const positiveResearch = positiveKeys.has('job-survey-app|research')
+  const negativeDevelopment = negativeKeys.has('job-survey-app|development')
+  const negativeResearch = negativeKeys.has('job-survey-app|research')
+  if ((positiveDevelopment && negativeDevelopment) || (positiveResearch && negativeResearch) || (positiveDevelopment && negativeResearch)) {
+    conflict = true
+  }
+  if (conflict) return emptyClassification('conflict')
+  if (positive.length === 0) return emptyClassification('unclear')
+
+  const included = SCENARIO_DEFINITIONS.filter((scenario) => {
+    if (scenario.id === 'job-survey-app') return positiveDevelopment || positiveResearch
+    return positiveKeys.has(`${scenario.id}|match`)
+  })
+  return {
+    needsClarification: false,
+    matches: included,
+    job: {
+      research: positiveResearch,
+      development: positiveDevelopment,
+      researchOnly: (positiveDevelopment || positiveResearch) && !positiveDevelopment,
+    },
+    clarificationReason: null,
+  }
+}
+
+function effectiveScenario(scenario, jobResearchOnly) {
+  if (scenario.id !== 'job-survey-app' || !jobResearchOnly) return scenario
+  const research = scenario.researchScope
+  const allowed = new Set(research.subtaskIds)
+  return {
+    ...scenario,
+    subtasks: scenario.subtasks.filter((subtask) => allowed.has(subtask.subtask_id)),
+    deliverables: [...research.deliverables],
+    acceptance_criteria: research.acceptance_criteria.map((item) => ({ ...item })),
+    constraints: [...scenario.constraints, research.constraint],
+    open_questions: [...scenario.open_questions, research.openQuestion],
+  }
 }
 
 function mergeSubtasks(matches) {
@@ -264,22 +438,35 @@ function validateCapabilities(capabilities) {
   }
 }
 
-function scenarioPlan({ projectId, goal, matches, evidenceRefs }) {
-  const subtasks = mergeSubtasks(matches)
-  const combined = matches.length > 1
-  const scenarioName = combined ? '组合目标' : matches[0].name
-  const scenarioId = combined ? 'combined' : matches[0].id
-  const businessObjects = unique(matches.flatMap((scenario) => scenario.business_objects))
+function scenarioPlan({ projectId, goal, matches, jobResearchOnly, evidenceRefs }) {
+  const effective = matches.map((scenario) => effectiveScenario(scenario, jobResearchOnly))
+  const subtasks = mergeSubtasks(effective)
+  const combined = effective.length > 1
+  const scenarioName = combined ? '组合目标' : effective[0].name
+  const scenarioId = combined ? 'combined' : effective[0].id
+  const businessObjects = unique(effective.flatMap((scenario) => scenario.business_objects))
   const capabilities = unique(subtasks.flatMap((subtask) => subtask.required_capabilities))
   validateCapabilities(capabilities)
   const roles = unique(subtasks.map((subtask) => subtask.primary_role))
-  const deliverables = unique(matches.flatMap((scenario) => scenario.deliverables))
-  const acceptanceCriteria = matches.flatMap((scenario) => scenario.acceptance_criteria.map((item) => ({ ...item })))
-  const constraints = unique(matches.flatMap((scenario) => scenario.constraints))
-  const openQuestions = unique(matches.flatMap((scenario) => scenario.open_questions))
+  const deliverables = unique(effective.flatMap((scenario) => scenario.deliverables))
+  const acceptanceCriteria = effective.flatMap((scenario) => scenario.acceptance_criteria.map((item) => ({ ...item })))
+  const constraints = unique(effective.flatMap((scenario) => scenario.constraints))
+  const openQuestions = unique(effective.flatMap((scenario) => scenario.open_questions))
   const dependencies = asDependencyList(subtasks)
   const evidenceIds = evidenceRefs.map((item) => item.evidence_id)
-  const componentNames = matches.map((scenario) => scenario.name)
+  const componentNames = effective.map((scenario) => scenario.name)
+  const jobScenario = matches.find((scenario) => scenario.id === 'job-survey-app') ?? null
+  const implementationScope = jobResearchOnly && jobScenario
+    ? {
+        status: 'pending_confirmation',
+        note: jobScenario.researchScope.constraint,
+        deferred_subtasks: jobScenario.subtasks
+          .filter((subtask) => !jobScenario.researchScope.subtaskIds.includes(subtask.subtask_id))
+          .map((subtask) => subtask.subtask_id),
+      }
+    : jobScenario
+      ? { status: 'confirmed' }
+      : { status: 'not_applicable' }
   const background = `由 pt_scenario_plan 按中文目标识别为「${scenarioName}」；执行前确认开放问题，完成后须人工业务验收。`
   const taskCreate = {
     project_id: projectId,
@@ -298,7 +485,7 @@ function scenarioPlan({ projectId, goal, matches, evidenceRefs }) {
     summary: `已识别场景：${componentNames.join('、')}。计划包含岗位、能力、依赖、交付与验收，业务验收通过前不得交付。`,
     scope: `覆盖场景：${componentNames.join('、')}；业务对象：${businessObjects.join('、')}。`,
     required_capabilities: capabilities,
-    risks: COMMON_RISKS,
+    risks: [...COMMON_RISKS],
     open_questions: openQuestions,
   }
   const taskPlan = {
@@ -310,7 +497,7 @@ function scenarioPlan({ projectId, goal, matches, evidenceRefs }) {
     goal,
     scenario: scenarioName,
     scenario_id: scenarioId,
-    scenarios: matches.map((scenario) => ({ id: scenario.id, name: scenario.name })),
+    scenarios: effective.map((scenario) => ({ id: scenario.id, name: scenario.name })),
     business_objects: businessObjects,
     roles,
     capabilities,
@@ -318,6 +505,7 @@ function scenarioPlan({ projectId, goal, matches, evidenceRefs }) {
     deliverables,
     acceptance_criteria: acceptanceCriteria,
     evidence_refs: evidenceRefs,
+    implementation_scope: implementationScope,
     require_business_acceptance: true,
     plan: {
       pt_task_create: taskCreate,
@@ -351,7 +539,7 @@ async function collectEvidenceRefs(store, projectId, actor) {
   return refs
 }
 
-function clarificationPlan(projectId, goal) {
+function clarificationPlan(projectId, goal, reason) {
   return {
     project_id: projectId,
     goal,
@@ -368,7 +556,8 @@ function clarificationPlan(projectId, goal) {
     require_business_acceptance: false,
     plan: null,
     needs_clarification: true,
-    clarification_questions: [...CLARIFICATION_QUESTIONS],
+    clarification_reason: reason ?? 'unclear',
+    clarification_questions: reason === 'conflict' ? [...CONFLICT_QUESTIONS] : [...CLARIFICATION_QUESTIONS],
     next: '请先向用户澄清目标；不要在目标不明确时强行调用 pt_task_create、pt_task_analyze 或 pt_task_plan。',
   }
 }
@@ -382,12 +571,15 @@ export async function buildScenarioPlan(store, input, actor) {
   await store.getProject(input.project_id, actor)
   const goal = input.goal.trim()
   const classification = classifyScenario(goal)
-  if (classification.needsClarification) return clarificationPlan(input.project_id, goal)
+  if (classification.needsClarification) {
+    return clarificationPlan(input.project_id, goal, classification.clarificationReason)
+  }
   const evidenceRefs = await collectEvidenceRefs(store, input.project_id, actor)
   return scenarioPlan({
     projectId: input.project_id,
     goal,
     matches: classification.matches,
+    jobResearchOnly: classification.job?.researchOnly === true,
     evidenceRefs,
   })
 }
