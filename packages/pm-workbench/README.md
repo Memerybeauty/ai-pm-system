@@ -35,14 +35,19 @@
 ## 本地验证
 
 ```sh
-node --test packages/pm-workbench/test/workbench.test.mjs
+node --test packages/pm-workbench/test/*.test.mjs
 ```
 
-当前工作台 Host 逻辑测试 3 项通过；运行时还通过 `cordis_inspect_query` / 当前 DSH 页面检查 slot 注册。页面视觉需在桌面页面中确认。
+2026-12-28 以隔离样本验证 DSH Desktop 0.2.1-rc.5 的 pm-system Web 客户端，工作台等待主面板和侧栏插槽声明后挂载。技术回放 T-20261228-1887e3f4 从待业务验收进入完成，交付 DL-20261228-3fda45d1 引用审核 Q-20261228-390f2f6a，预览 result.md 正常。样本不计业务效果。
 
 ## 安装
 
-由当前 DSH profile 的 Plugin Manager 安装本 bundle；Host 相对引用同一仓库的 `packages/pm-runtime/lib/store.js`。本安装针对当前桌面工作台评估，不改变 `pm-runtime` 的任务服务、preset 或状态根。
+先按运行包说明建立 pm-system，在仓库根目录使用 Desktop 配套 CLI 执行下列命令。两个链接包须来自同一工作树。
+
+```sh
+dsh plugin --profile pm-system add --offline "link:$PWD/packages/pm-workbench"
+dsh --profile pm-system --host 127.0.0.1
+```
 
 ## 人工验收操作
 
