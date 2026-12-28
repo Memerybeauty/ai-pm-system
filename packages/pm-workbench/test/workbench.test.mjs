@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -42,6 +43,32 @@ function fakeStore(taskValue) {
   }
 }
 
+const sha256Of = (value) => createHash('sha256').update(value).digest('hex')
+
+async function previewStore(t, { content, sha256, extension = '.md' }) {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'pm-workbench-'))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const deliveryDir = path.join(base, 'tasks', 'T-1', 'delivery')
+  const artifactDir = path.join(deliveryDir, 'artifacts', 'A-1')
+  await mkdir(artifactDir, { recursive: true })
+  const artifactPath = path.join(artifactDir, `result${extension}`)
+  await writeFile(artifactPath, content)
+  const artifact = {
+    artifact_id: 'ART-1',
+    delivery_path: `delivery/artifacts/A-1/result${extension}`,
+    source_path: `assignments/A-1/result${extension}`,
+    size: Buffer.byteLength(content),
+  }
+  if (sha256 !== undefined) artifact.sha256 = sha256
+  return {
+    store: {
+      async operatorTask() {
+        return { task: task({ delivery_dir: deliveryDir, delivery: { artifacts: [artifact] } }) }
+      },
+    },
+  }
+}
+
 test('工作台概览汇总项目、待决定和待完成任务', () => {
   const result = summarizeOverview({
     projects: [{ project_id: 'P-1', name: '项目', status: 'ACTIVE', members: ['s-root'], updated_at: '2026-12-18T00:00:00.000Z' }],
@@ -79,32 +106,9 @@ test('工作台 PASS 完成、条件接受与拒绝都写入明确来源', async
 })
 
 test('工作台只从交付目录读取并预览产物', async (t) => {
-  const base = await mkdtemp(path.join(os.tmpdir(), 'pm-workbench-'))
-  t.after(() => rm(base, { recursive: true, force: true }))
-  const taskRoot = path.join(base, 'tasks', 'T-1')
-  const deliveryDir = path.join(taskRoot, 'delivery')
-  const artifactDir = path.join(deliveryDir, 'artifacts', 'A-1')
-  await mkdir(artifactDir, { recursive: true })
-  const artifactPath = path.join(artifactDir, 'result.md')
-  await writeFile(artifactPath, '# 工作台预览\n', 'utf8')
-  const response = await buildArtifactPreview({
-    async operatorTask() {
-      return {
-        task: task({
-          delivery_dir: deliveryDir,
-          delivery: {
-            artifacts: [{
-              artifact_id: 'ART-1',
-              delivery_path: 'delivery/artifacts/A-1/result.md',
-              source_path: 'assignments/A-1/result.md',
-              sha256: 'hash',
-              size: 16,
-            }],
-          },
-        }),
-      }
-    },
-  }, 'T-1', 'ART-1')
+  const content = '# 工作台预览\n'
+  const { store } = await previewStore(t, { content, sha256: sha256Of(content) })
+  const response = await buildArtifactPreview(store, 'T-1', 'ART-1')
   assert.equal(response.kind, 'text')
   assert.match(response.text, /工作台预览/)
   assert.equal(response.name, 'result.md')
@@ -116,4 +120,32 @@ test('工作台只从交付目录读取并预览产物', async (t) => {
     '/api/pm-workbench/task-action',
     '/api/pm-workbench/artifact',
   ])
+})
+
+test('工作台拒绝与交付记录 sha256 不匹配的产物，即使大小相同', async (t) => {
+  const original = '# 工作台预览\n'
+  const tampered = '# 工作台篡改\n'
+  assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original))
+  const { store } = await previewStore(t, { content: tampered, sha256: sha256Of(original) })
+  await assert.rejects(() => buildArtifactPreview(store, 'T-1', 'ART-1'), /sha256/)
+})
+
+test('工作台兼容缺少 sha256 的旧交付记录', async (t) => {
+  const content = '# 旧记录\n'
+  const { store } = await previewStore(t, { content })
+  const response = await buildArtifactPreview(store, 'T-1', 'ART-1')
+  assert.equal(response.kind, 'text')
+  assert.match(response.text, /旧记录/)
+})
+
+test('工作台拒绝存在但无效的 sha256', async (t) => {
+  const content = '# 工作台预览\n'
+  const { store } = await previewStore(t, { content, sha256: 'hash' })
+  await assert.rejects(() => buildArtifactPreview(store, 'T-1', 'ART-1'), /sha256/)
+})
+
+test('工作台拒绝显式 null 的 sha256', async (t) => {
+  const content = '# 工作台预览\n'
+  const { store } = await previewStore(t, { content, sha256: null })
+  await assert.rejects(() => buildArtifactPreview(store, 'T-1', 'ART-1'), /sha256/)
 })

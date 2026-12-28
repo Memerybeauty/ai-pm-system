@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { getTaskStore } from '../pm-runtime/lib/store.js'
@@ -145,6 +146,16 @@ function artifactPath(task, artifact) {
   return absolute
 }
 
+function verifyArtifactSha256(artifact, bytes) {
+  const expected = artifact?.sha256
+  if (expected === undefined) return
+  if (typeof expected !== 'string' || !/^[0-9a-f]{64}$/i.test(expected)) {
+    throw new Error('交付记录 sha256 无效')
+  }
+  const actual = createHash('sha256').update(bytes).digest('hex')
+  if (actual !== expected.toLowerCase()) throw new Error('交付记录 sha256 与产物内容不匹配')
+}
+
 export async function buildArtifactPreview(store, taskId, artifactId) {
   const { task } = await store.operatorTask(taskId)
   const artifact = task.delivery?.artifacts?.find((item) => item.artifact_id === artifactId)
@@ -169,17 +180,23 @@ export async function buildArtifactPreview(store, taskId, artifactId) {
     truncated: false,
     data_url: null,
   }
-  if (IMAGE_EXTENSIONS.has(extension) && info.size <= previewLimit) {
+  const isImage = IMAGE_EXTENSIONS.has(extension)
+  const isText = TEXT_EXTENSIONS.has(extension)
+  if ((isImage || isText) && info.size <= previewLimit) {
+    // 读取一次原始字节，校验与展示共用同一份内容
     const bytes = await readFile(absolute)
-    result.kind = 'image'
-    result.mime = IMAGE_EXTENSIONS.get(extension)
-    result.data_url = `data:${result.mime};base64,${bytes.toString('base64')}`
-  } else if (TEXT_EXTENSIONS.has(extension) && info.size <= previewLimit) {
-    const text = await readFile(absolute, 'utf8')
-    result.kind = 'text'
-    result.mime = 'text/plain; charset=utf-8'
-    result.text = text.length > textLimit ? text.slice(0, textLimit) : text
-    result.truncated = text.length > textLimit
+    verifyArtifactSha256(artifact, bytes)
+    if (isImage) {
+      result.kind = 'image'
+      result.mime = IMAGE_EXTENSIONS.get(extension)
+      result.data_url = `data:${result.mime};base64,${bytes.toString('base64')}`
+    } else {
+      const text = bytes.toString('utf8')
+      result.kind = 'text'
+      result.mime = 'text/plain; charset=utf-8'
+      result.text = text.length > textLimit ? text.slice(0, textLimit) : text
+      result.truncated = text.length > textLimit
+    }
   }
   return result
 }
