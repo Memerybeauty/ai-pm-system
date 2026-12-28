@@ -90,10 +90,11 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 岗位统筹：
 
 - `pt_capability_list`：查看 53 项能力和岗位归属。
+- `pt_scenario_plan`：按中文目标只读识别岗位调研应用、字段变更、效果复盘、组合目标或需澄清；复用现有能力 ID 输出场景、业务对象、岗位、能力、依赖、交付、验收，以及可直接调用的 `pt_task_create`/`pt_task_analyze`/`pt_task_plan` 计划（创建参数含 `require_business_acceptance=true`）。目标不明确时不生成计划；仅引用同项目已完成任务的交付证据 ID 与来源。
 - `pt_project_list/get/create`：选择或创建项目；`pt_project_add_member` 授权项目成员（需用户审批）。
 - `pt_task_create`（必须传 `project_id`）→ `pt_task_analyze` → `pt_task_plan` → `pt_task_dispatch`（服务端启动并绑定目标岗位子 Agent）
 - `pt_task_submit_verification` → 服务端启动并绑定 `pm-quality-reviewer`，返回 Review Handoff。
-- `pt_task_complete`（条件通过触发用户审批）、`pt_task_cancel`（用户审批）、`pt_task_fail`（用户审批，标记 FAILED）、`pt_task_get/list/trace`（列表可按 project_id 过滤）、`pt_delivery_get`、`pt_audit_get`、`pt_approval_request`。
+- `pt_task_complete`（条件通过或业务验收触发用户审批）、`pt_task_cancel`（用户审批）、`pt_task_fail`（用户审批，标记 FAILED）、`pt_task_get/list/trace`（列表可按 project_id 过滤）、`pt_delivery_get`、`pt_audit_get`、`pt_approval_request`。
 
 专业岗位：
 
@@ -118,13 +119,19 @@ DSH 会话日志仍由 DSH 写入 `$DSH_HOME/sessions`，任务服务只保存�
 
 REWORK 流程：QA FAIL 后任务设置 `rework_required`，必须重新 dispatch 并提交**新返工结果**后才能再次 submit verification；返工委派继承任务级验收标准并携带上一轮失败项。返工 Assignment `FAILED` 后可再次派发。达到最大返工轮次后设置 `requires_human`，停止自动 dispatch/验证；用户审批后可 `pt_task_fail` 或 `pt_task_cancel`。
 
+## 场景计划
+
+`pt_scenario_plan` 是岗位统筹的只读工具。它按中文目标识别岗位调研应用、字段变更、效果复盘或组合目标；目标不明确时返回 `needs_clarification=true` 和澄清问题，`plan=null`，不强行生成。结果包含 `scenario`/`scenario_id`、`business_objects`、`roles`、`capabilities`、`dependencies`、`deliverables`、`acceptance_criteria`、`evidence_refs`，以及 `plan.pt_task_create`、`plan.pt_task_analyze`、`plan.pt_task_plan` 三组调用参数；创建参数含 `require_business_acceptance=true`。后两步的 `task_id` 使用 `pt_task_create` 的返回值填入。
+
+计划中的能力 ID 均来自现有能力目录。`evidence_refs` 仅引用当前授权项目下已完成任务的交付产物，包含证据 ID、来源路径、任务 ID 与交付 ID；其他项目和未完成任务不会进入结果。工具的 project 访问复用任务服务的授权查询。
+
 ## 已验证
 
 ```sh
 node --test test/*.test.mjs
 ```
 
-当前 23 个测试通过：状态目录路径守卫、任务完整生命周期、角色授权与能力归属、验证失败返工、条件通过/取消授权、条件拒绝审批、任务状态/工作区分离与归属隔离、子 Agent/preset/父子绑定、QA 执行接单与参与记录、执行者伪装审核拒绝、QA FAIL 后禁止绕过返工、返工失败重派、最大返工轮次人工决定、子 Agent/reviewer 启动失败回滚、重启恢复、Project 契约与跨项目隔离、default-project 迁移、Delivery manifest、审计哈希链、Verifier 负向边界、工具层完整协议（含取消中断子会话）、工具注册与岗位面一致、宿主守卫（岗位工具面、QA 双身份与状态路径）拒绝越权。
+当前 34 个测试通过：状态目录路径守卫、任务完整生命周期、角色授权与能力归属、验证失败返工、条件通过/取消授权、条件拒绝审批、任务状态/工作区分离与归属隔离、子 Agent/preset/父子绑定、QA 执行接单与参与记录、执行者伪装审核拒绝、QA FAIL 后禁止绕过返工、返工失败重派、最大返工轮次人工决定、子 Agent/reviewer 启动失败回滚、重启恢复、Project 契约与跨项目隔离、default-project 迁移、Delivery manifest、审计哈希链、Verifier 负向边界、工具层完整协议（含取消中断子会话）、工具注册与岗位面一致、宿主守卫（岗位工具面、QA 双身份与状态路径）拒绝越权、场景计划（中文目标识别、真实 TaskStore 计划、同项目交付证据、跨项目隔离、组合目标、需澄清）。
 
 另外，在临时 DSH profile 中通过 `/api/session/create` 创建过全部 7 个 preset 的会话，均成功挂载；期间发现并修正了 `dsh-tool-workspace-dependencies` 缺少 `source` 配置的问题。
 
